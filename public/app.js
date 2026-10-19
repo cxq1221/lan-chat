@@ -5,10 +5,15 @@ let upload;
 const messages = new Map();
 const timeline = $('timeline');
 const input = $('input');
-const desktopAddresses = new URLSearchParams(location.search).getAll('lan');
-if (desktopAddresses.length) {
+const desktopParams = new URLSearchParams(location.search);
+const desktopAddresses = desktopParams.getAll('lan');
+if (desktopParams.has('desktop') || desktopAddresses.length) {
   $('desktop-access').hidden = false;
-  $('desktop-address-list').replaceChildren(...desktopAddresses.map(address => {
+  const role = desktopParams.get('role');
+  const roomName = desktopParams.get('room');
+  $('desktop-access-label').textContent = role === 'client' ? '已连接现有聊天室' : '局域网访问地址';
+  $('desktop-room-name').textContent = roomName ? (role === 'client' ? `· ${roomName}` : '') : '';
+  const rows = desktopAddresses.map(address => {
     const row = document.createElement('div'); row.className = 'desktop-address-row';
     const value = document.createElement('code'); value.textContent = address;
     const copy = document.createElement('button'); copy.type = 'button'; copy.textContent = '复制';
@@ -18,7 +23,12 @@ if (desktopAddresses.length) {
       setTimeout(() => { copy.textContent = '复制'; }, 1500);
     };
     row.append(value, copy); return row;
-  }));
+  });
+  if (!rows.length) {
+    const empty = document.createElement('span'); empty.className = 'desktop-address-empty';
+    empty.textContent = '未检测到局域网地址'; rows.push(empty);
+  }
+  $('desktop-address-list').replaceChildren(...rows);
 }
 try { input.value = sessionStorage.getItem('lan-chat-dev-draft') || ''; sessionStorage.removeItem('lan-chat-dev-draft'); } catch {}
 const colors = new Set(['blue','green','amber','rose','violet','teal']);

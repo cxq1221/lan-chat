@@ -1,17 +1,30 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
-import { homedir, networkInterfaces } from 'node:os';
+import { homedir, hostname, networkInterfaces } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, dirname } from 'node:path';
+import { PROTOCOL, PRODUCT, publishRoom } from './lib/discovery.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 export async function startChatServer(options = {}) {
 const devVersion = process.env.NODE_ENV === 'development' ? randomUUID() : null;
 const dir = options.dataDir || process.env.DATA_DIR || join(root, 'data');
 mkdirSync(dir, { recursive: true });
+const roomFile = join(dir, 'room.json');
+let roomId;
+try { roomId = JSON.parse(readFileSync(roomFile, 'utf8')).roomId; } catch {}
+if (!/^[a-f0-9-]{36}$/.test(String(roomId || ''))) {
+  roomId = randomUUID();
+  writeFileSync(roomFile, JSON.stringify({ roomId }), { mode: 0o600 });
+}
+const instanceId = randomUUID();
+const hostName = hostname();
+const roomName = `同频 · ${hostName}`;
+let version = '';
+try { version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version || ''; } catch {}
 const fileDir = join(dir, 'files');
 mkdirSync(fileDir, { recursive: true });
 const saveDir = options.saveDir || process.env.SAVE_DIR
@@ -123,6 +136,18 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'");
   try {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/health' && req.method === 'GET') {
+      return json(res, 200, {
+        product: PRODUCT,
+        protocol: PROTOCOL,
+        roomId,
+        instanceId,
+        name: roomName,
+        host: hostName,
+        port: server.address()?.port,
+        version
+      });
+    }
     if (req.method === 'GET' && assets.has(url.pathname)) {
       const [name, type] = assets.get(url.pathname);
       res.writeHead(200, { 'Content-Type': type }); return res.end(readFileSync(join(root, 'public', name)));
@@ -226,22 +251,38 @@ try {
   }
 } catch (error) { clearInterval(cleanup); db.close(); throw error; }
 const port = server.address().port;
+let advertisement = null;
+try {
+  advertisement = await publishRoom({ port, roomId, instanceId, host: hostName, name: roomName, version });
+} catch (error) {
+  console.warn('mDNS 广播不可用，服务仍可继续运行：' + (error?.message || error));
+}
 console.log(`群聊已启动：http://localhost:${port}`);
 console.log(`文件保存目录：${saveDir}${keepFiles ? '（消息过期后保留文件）' : ''}`);
+console.log(`mDNS 服务：_lanchat._tcp${advertisement ? ' 已广播' : ' 未启用'}`);
 for (const list of Object.values(networkInterfaces())) for (const net of list || []) if (net.family === 'IPv4' && !net.internal) console.log(`局域网地址：http://${net.address}:${port}`);
 let closing;
 return {
   port,
+  roomId,
+  instanceId,
+  host: hostName,
+  name: roomName,
+  version,
   saveDir,
   keepFiles,
   close() {
     if (closing) return closing;
     clearInterval(cleanup);
     for (const res of streams.keys()) res.end();
-    closing = new Promise(resolve => {
-      const timer = setTimeout(() => server.closeAllConnections(), 5000);
-      server.close(() => { clearTimeout(timer); db.close(); resolve(); });
-    });
+    closing = (async () => {
+      try { await advertisement?.stop(); } catch {}
+      await new Promise(resolve => {
+        const timer = setTimeout(() => server.closeAllConnections(), 5000);
+        server.close(() => { clearTimeout(timer); resolve(); });
+      });
+      db.close();
+    })();
     return closing;
   }
 };
