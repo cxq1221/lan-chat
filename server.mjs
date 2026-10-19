@@ -235,19 +235,31 @@ const server = http.createServer(async (req, res) => {
 });
 const requestedPort = options.port ?? Number(process.env.PORT || 81);
 const candidates = options.fallback ? [...new Set([requestedPort, 8787, 0])] : [requestedPort];
+function listen(port, host) {
+  return new Promise((resolve, reject) => {
+    const failed = error => { server.off('listening', ready); reject(error); };
+    const ready = () => { server.off('error', failed); resolve(); };
+    server.once('error', failed);
+    server.once('listening', ready);
+    server.listen({ port, host, ...(host === '::' ? { ipv6Only: false } : {}) });
+  });
+}
 try {
+  let lastError;
   for (let index = 0; index < candidates.length; index++) {
-    try {
-      await new Promise((resolve, reject) => {
-        const failed = error => { server.off('listening', ready); reject(error); };
-        const ready = () => { server.off('error', failed); resolve(); };
-        server.once('error', failed); server.once('listening', ready);
-        server.listen(candidates[index], '0.0.0.0');
-      });
-      break;
-    } catch (error) {
-      if (!['EADDRINUSE', 'EACCES'].includes(error.code) || index === candidates.length - 1) throw error;
+    let bound = false;
+    for (const host of ['::', '0.0.0.0']) {
+      try {
+        await listen(candidates[index], host);
+        bound = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (!['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(error.code)) throw error;
+      }
     }
+    if (bound) break;
+    if (index === candidates.length - 1) throw lastError;
   }
 } catch (error) { clearInterval(cleanup); db.close(); throw error; }
 const port = server.address().port;
