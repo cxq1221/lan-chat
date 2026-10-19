@@ -50,8 +50,15 @@ Allow desktop installations on the same LAN to find one existing LanChat room an
 - `npm run desktop:smoke` passed with `DESKTOP_SMOKE_OK`.
 - The development client and packaged app both joined the existing `:81` room without starting `:8787`.
 - Quitting the packaged client left the `:81` server running.
-- `LanChat-1.3.0-mac-arm64.dmg` passed `hdiutil verify`; its SHA-256 is `1636b9453499462fbc2328c99bbd435002485b69325806ef8a5c5b4c508e554e`.
-- The packaged app passed `desktop/check.cjs` and reports macOS arm64, version 1.3.0.
+- The packaged app passed `desktop/check.cjs` and reports macOS arm64.
+
+### 1.3.1 hostname regression
+
+- [x] Reproduce the macOS Bonjour conflict caused by publishing A/AAAA records under the system hostname.
+- [x] Publish each room under a dedicated `lanchat-<roomId>.local` host record.
+- [x] Restore `LocalHostName` to `joey` and confirm `hostname` returns `joey.local`.
+- [x] Restart the service three times and the packaged client once without another hostname change.
+- [x] Build and verify `LanChat-1.3.1-mac-arm64.dmg`; SHA-256 is `57f7447eaa8aec6b2e67d6efa40614c9e7ef73c844278a923b072ea7030bdcce`.
 
 ## Risks and mitigations
 
@@ -61,6 +68,7 @@ Allow desktop installations on the same LAN to find one existing LanChat room an
 | Unrelated service occupies port 81/8787 | Wrong UI or duplicate room | Require a strict `/api/health` match before attaching |
 | Two machines start simultaneously | Temporary split room | Second discovery pass and deterministic room-ID arbitration |
 | mDNS package omitted from packaged app | Discovery works in dev only | Include production dependency and verify packaged smoke test |
+| JavaScript mDNS responder reuses system hostname | macOS renames `joey.local` after Bonjour conflicts | Publish a dedicated host record derived from the room ID |
 | Remote host disappears | Client reconnect loop | Keep room identity visible; do not silently create a new room |
 
 ## Open questions

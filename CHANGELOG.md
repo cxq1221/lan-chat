@@ -1,5 +1,10 @@
 # 更新记录
 
+## 1.3.1 — 2026-10-19
+
+- 修复 mDNS 广播复用系统主机名的问题，避免 macOS 自动将 `joey.local` 改成 `joey-2.local`、`joey-3.local` 等名称。
+- 每个聊天室改为广播独立的 `lanchat-<roomId>.local` 主机记录；界面仍显示真实计算机名称。
+
 ## 1.3.0 — 2026-10-19
 
 - 新增 `_lanchat._tcp` mDNS/Bonjour 广播和局域网聊天室发现。
