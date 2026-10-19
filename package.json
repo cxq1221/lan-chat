@@ -30,6 +30,7 @@
     "directories": {
       "output": "dist"
     },
+    "afterAllArtifactBuild": "scripts/after-all-artifact-build.cjs",
     "files": [
       "desktop/**",
       "lib/**",

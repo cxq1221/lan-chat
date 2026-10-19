@@ -79,4 +79,4 @@ npm run dist:mac -- --x64    # Intel Mac
 npm run dist:win            # Windows x64
 ```
 
-产物保存在 `dist/`。建议在对应系统构建。GitHub Actions 会在 `v*` 标签推送后分别在 Windows、Apple Silicon Mac 和 Intel Mac 上运行测试、构建安装包并上传到 Release；也可以手动运行 Desktop apps 工作流生成构建产物。发布前如需签名，应配置自己的开发者证书并调整构建签名设置。
+产物保存在 `dist/`，每次构建完成会自动删除该目录中其他版本的安装包和 blockmap，只保留当前 `package.json` 版本。建议在对应系统构建。GitHub Actions 会在 `v*` 标签推送后分别在 Windows、Apple Silicon Mac 和 Intel Mac 上运行测试、构建安装包并上传到 Release；也可以手动运行 Desktop apps 工作流生成构建产物。发布前如需签名，应配置自己的开发者证书并调整构建签名设置。
