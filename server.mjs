@@ -153,7 +153,28 @@ function deletePhysicalFile(row) {
 }
 const emit = (res, type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 function broadcast(type, data) { for (const res of streams.keys()) emit(res, type, data); }
-function presence() { broadcast('presence', { count: new Set(streams.values()).size }); }
+function clientIp(req) {
+  const raw = String(req.socket?.remoteAddress || '').trim();
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+}
+function onlineMembers() {
+  const byId = new Map();
+  for (const entry of streams.values()) {
+    const existing = byId.get(entry.id);
+    if (!existing) {
+      byId.set(entry.id, { id: entry.id, name: entry.name, color: entry.color, ip: entry.ip, tabs: 1, connectedAt: entry.connectedAt });
+    } else {
+      existing.tabs++;
+      if (entry.connectedAt < existing.connectedAt) existing.connectedAt = entry.connectedAt;
+      if (!existing.ip && entry.ip) existing.ip = entry.ip;
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.connectedAt - b.connectedAt);
+}
+function presence() {
+  const members = onlineMembers();
+  broadcast('presence', { count: members.length, members });
+}
 function identity(req, res) {
   const id = /(?:^|;\s*)lan_identity=([a-f0-9-]{36})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
   let user = id && db.prepare('SELECT * FROM users WHERE id=?').get(id);
@@ -267,6 +288,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': type }); return res.end(readFileSync(join(root, 'public', name)));
     }
     if (url.pathname === '/api/me' && req.method === 'GET') return json(res, 200, identity(req, res));
+    if (url.pathname === '/api/presence' && req.method === 'GET') {
+      const members = onlineMembers();
+      return json(res, 200, { count: members.length, members });
+    }
     if (url.pathname === '/api/folders' && req.method === 'GET') {
       return json(res, 200, { folders: listFolders() });
     }
@@ -475,7 +500,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/events' && req.method === 'GET') {
       const user = identity(req, res);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      streams.set(res, user.id); emit(res, 'ready', { devVersion }); presence();
+      streams.set(res, { id: user.id, name: user.name, color: user.color, ip: clientIp(req), connectedAt: Date.now() });
+      emit(res, 'ready', { devVersion }); presence();
       const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15000);
       req.on('close', () => { clearInterval(heartbeat); streams.delete(res); presence(); }); return;
     }

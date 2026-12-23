@@ -30,8 +30,14 @@ test('identities, live delivery, presence, pagination, retention and restart per
     await start();const a=await identity(), b=await identity();
     assert.notEqual(a.user.id,b.user.id);assert.deepEqual((await identity(a.cookie)).user,a.user);
     const sa=await stream(a.cookie), sb=await stream(b.cookie), sa2=await stream(a.cookie);
-    await until(()=>sa.events.some(e=>e.type==='presence'&&e.data.count===2));
-    assert.equal(sa.events.filter(e=>e.type==='presence').at(-1).data.count,2);
+    await until(()=>sa.events.some(e=>e.type==='presence'&&e.data.count===2&&e.data.members?.find(m=>m.id===a.user.id)?.tabs===2));
+    const latestPresence = sa.events.filter(e=>e.type==='presence').at(-1).data;
+    assert.equal(latestPresence.count,2);
+    assert.equal(latestPresence.members.length,2);
+    assert.equal(latestPresence.members.find(m=>m.id===a.user.id)?.tabs,2);
+    const presenceApi = await (await fetch(base+'/api/presence')).json();
+    assert.equal(presenceApi.count,2);
+    assert.equal(presenceApi.members.length,2);
     const msg=await (await post(a.cookie,'你好\n<script>alert(1)</script>')).json();
     await until(()=>sb.events.some(e=>e.type==='message'&&e.data.id===msg.id));
     assert.equal(msg.userId,a.user.id);assert.equal(msg.text,'你好\n<script>alert(1)</script>');
@@ -62,8 +68,11 @@ test('identities, live delivery, presence, pagination, retention and restart per
     assert.match(html,/id="transfer-queue"/);
     assert.match(html,/id="media-lightbox"/);
     assert.match(html,/id="files-view"/);
+    assert.match(html,/id="members-popover"/);
+    assert.match(html,/id="image-input"[^>]*accept="image\/\*"/);
     const js=await (await fetch(base+'/app.js')).text();
     assert.match(js,/addEventListener\('drop'/);
+    assert.match(js,/formatSpeed/);
     const filesJs=await (await fetch(base+'/files.js')).text();
     assert.match(filesJs,/createFileManager/);
     assert.equal((await fetch(base+'/api/files/00000000-0000-4000-8000-000000000000')).status,404);

@@ -45,7 +45,21 @@
             <button id="mobile-nav-chat" type="button" class="active">聊天</button>
             <button id="mobile-nav-files" type="button">文件 <span id="mobile-files-count">0</span></button>
           </div>
-          <div class="connection"><span id="status-dot"></span><span id="status">正在连接</span><i></i><span id="online">— 人在线</span></div>
+          <div class="connection">
+            <span id="status-dot"></span>
+            <span id="status">正在连接</span>
+            <i></i>
+            <div class="online-wrap">
+              <button id="online" class="online-btn" type="button" aria-expanded="false" aria-controls="members-popover" title="点击查看当前在线成员">— 人在线</button>
+              <div class="members-popover" id="members-popover" role="dialog" aria-label="在线成员" hidden>
+                <div class="members-head">
+                  <strong id="members-title">在线成员</strong>
+                  <button id="members-close" type="button" aria-label="关闭成员列表">×</button>
+                </div>
+                <div class="members-list" id="members-list"></div>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -91,7 +105,9 @@
                 <small id="fm-current-stats">0 个文件 · 0 B</small>
               </div>
               <div class="fm-toolbar-actions">
-                <input id="fm-file-input" type="file" multiple hidden>
+                <input id="fm-file-input" type="file" multiple class="sr-file-input">
+                <input id="fm-image-input" type="file" accept="image/*" multiple class="sr-file-input">
+                <button id="fm-upload-image" type="button" class="fm-secondary-btn" title="从系统相册选择图片上传">＋ 相册</button>
                 <button id="fm-upload-here" type="button" class="fm-primary-btn">＋ 上传到「默认文件夹」</button>
               </div>
             </div>
@@ -173,9 +189,9 @@
               <span class="shortcut-hint">Enter 发送 <b>·</b> Shift + Enter 换行</span>
             </div>
             <div class="composer-actions">
-              <input id="file-input" type="file" multiple hidden disabled>
-              <input id="image-input" type="file" accept="image/*,video/*" multiple hidden disabled>
-              <button id="image" type="button" disabled aria-label="添加图片或视频" title="添加图片或视频，可多选，传输中也可继续添加">＋ <span>图片</span></button>
+              <input id="file-input" type="file" multiple class="sr-file-input" disabled>
+              <input id="image-input" type="file" accept="image/*" multiple class="sr-file-input" disabled>
+              <button id="image" type="button" disabled aria-label="从相册添加图片" title="添加图片，可多选，手机上直接打开系统相册">＋ <span>图片</span></button>
               <button id="attach" type="button" disabled aria-label="上传文件" title="上传任意文件，可多选，传输中也可继续添加，单个最大 500 MB">＋ <span>文件</span></button>
               <button id="send" type="submit" disabled>发送 <span>↑</span></button>
             </div>

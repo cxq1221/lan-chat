@@ -52,7 +52,39 @@ function error(text = '') { $('error').textContent = text; $('error').hidden = !
 function bottom() { timeline.scrollTop = timeline.scrollHeight; $('new-messages').hidden = true; }
 function fileSize(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  return bytes < 1000 ? bytes + ' B' : bytes < 1_000_000 ? (bytes / 1000).toFixed(1) + ' KB' : (bytes / 1_000_000).toFixed(1) + ' MB';
+  if (bytes < 1000) return bytes + ' B';
+  if (bytes < 1_000_000) return (bytes / 1000).toFixed(1) + ' KB';
+  if (bytes < 1_000_000_000) return (bytes / 1_000_000).toFixed(1) + ' MB';
+  return (bytes / 1_000_000_000).toFixed(2) + ' GB';
+}
+function formatSpeed(bytesPerSec) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  return fileSize(Math.round(bytesPerSec)) + '/s';
+}
+function createSpeedTracker() {
+  const startedAt = performance.now();
+  let lastAt = startedAt;
+  let lastBytes = 0;
+  let smoothBps = 0;
+  return {
+    sample(loaded) {
+      const now = performance.now();
+      const dt = now - lastAt;
+      if (dt >= 200) {
+        const instant = ((loaded - lastBytes) * 1000) / dt;
+        smoothBps = smoothBps > 0 ? smoothBps * 0.6 + instant * 0.4 : instant;
+        lastAt = now;
+        lastBytes = loaded;
+      } else if (smoothBps === 0 && now - startedAt >= 80 && loaded > 0) {
+        smoothBps = (loaded * 1000) / (now - startedAt);
+      }
+      return smoothBps;
+    },
+    finish(loaded) {
+      const elapsed = Math.max(1, performance.now() - startedAt);
+      return loaded > 0 ? (loaded * 1000) / elapsed : 0;
+    }
+  };
 }
 function mediaKind(fileName) {
   const name = String(fileName || '');
@@ -411,10 +443,40 @@ function clearAutoHide() {
 
 function taskStatusText(task) {
   if (task.status === 'queued') return task.kind === 'upload' ? '等待上传' : '等待下载';
-  if (task.status === 'active') return `${task.percent}%`;
-  if (task.status === 'done') return '已完成 ✓';
+  if (task.status === 'active') {
+    const speed = formatSpeed(task.speed);
+    return speed ? `${speed} · ${task.percent}%` : `${task.percent}%`;
+  }
+  if (task.status === 'done') {
+    const speed = formatSpeed(task.speed);
+    return speed ? `已完成 · ${speed}` : '已完成 ✓';
+  }
   if (task.status === 'canceled') return '已取消';
   return task.errorText || (task.kind === 'upload' ? '上传失败' : '下载失败');
+}
+
+function updateQueueSummary() {
+  let uploading = 0, downloading = 0, waiting = 0, done = 0, failed = 0;
+  for (const t of tasks) {
+    if (t.status === 'active') { if (t.kind === 'upload') uploading++; else downloading++; }
+    else if (t.status === 'queued') waiting++;
+    else if (t.status === 'done') done++;
+    else failed++;
+  }
+  const parts = [];
+  if (uploading) {
+    const upSpeed = formatSpeed(activeUploadTask?.speed);
+    parts.push(upSpeed ? `上传中 ${uploading} (${upSpeed})` : `上传中 ${uploading}`);
+  }
+  if (downloading) {
+    const dlSpeed = formatSpeed(activeDownloadTask?.speed);
+    parts.push(dlSpeed ? `下载中 ${downloading} (${dlSpeed})` : `下载中 ${downloading}`);
+  }
+  if (waiting) parts.push(`等待 ${waiting}`);
+  if (done) parts.push(`已完成 ${done}`);
+  if (failed) parts.push(`未完成 ${failed}`);
+  queueSummary.textContent = parts.length ? `传输队列 · ${parts.join(' · ')}` : '传输队列';
+  return { uploading, downloading, waiting, done, failed };
 }
 
 function updateTaskProgressDom(task) {
@@ -422,6 +484,7 @@ function updateTaskProgressDom(task) {
   if (!refs) return;
   refs.status.textContent = taskStatusText(task);
   if (refs.meter) refs.meter.value = task.percent;
+  updateQueueSummary();
 }
 
 function buildTaskNode(task) {
@@ -507,20 +570,7 @@ function renderQueue() {
   }
   queuePanel.hidden = false;
 
-  let uploading = 0, downloading = 0, waiting = 0, done = 0, failed = 0;
-  for (const t of tasks) {
-    if (t.status === 'active') { if (t.kind === 'upload') uploading++; else downloading++; }
-    else if (t.status === 'queued') waiting++;
-    else if (t.status === 'done') done++;
-    else failed++;
-  }
-  const parts = [];
-  if (uploading) parts.push(`上传中 ${uploading}`);
-  if (downloading) parts.push(`下载中 ${downloading}`);
-  if (waiting) parts.push(`等待 ${waiting}`);
-  if (done) parts.push(`已完成 ${done}`);
-  if (failed) parts.push(`未完成 ${failed}`);
-  queueSummary.textContent = parts.length ? `传输队列 · ${parts.join(' · ')}` : '传输队列';
+  const { uploading, downloading, waiting, done, failed } = updateQueueSummary();
 
   const busy = uploading + downloading + waiting > 0;
   queueClearDoneBtn.hidden = done === 0 || (!busy && failed === 0);
@@ -564,6 +614,7 @@ function retryTask(task) {
   task.status = 'queued';
   task.loaded = 0;
   task.percent = 0;
+  task.speed = 0;
   task.errorText = '';
   task.cancelFn = null;
   renderQueue();
@@ -592,7 +643,9 @@ function runUploadTask(task) {
     task.status = 'active';
     task.loaded = 0;
     task.percent = 0;
+    task.speed = 0;
     task.errorText = '';
+    const tracker = createSpeedTracker();
     const xhr = new XMLHttpRequest();
     let aborted = false;
     task.cancelFn = () => { aborted = true; xhr.abort(); };
@@ -606,11 +659,13 @@ function runUploadTask(task) {
       if (!e.lengthComputable) return;
       task.loaded = e.loaded;
       task.percent = e.total > 0 ? Math.min(100, Math.round(e.loaded / e.total * 100)) : 100;
+      task.speed = tracker.sample(e.loaded);
       updateTaskProgressDom(task);
     };
     xhr.onload = () => {
       if (xhr.status === 201) {
         task.percent = 100;
+        task.speed = tracker.finish(task.loaded || task.size);
         task.status = 'done';
         try {
           const m = JSON.parse(xhr.responseText);
@@ -620,16 +675,17 @@ function runUploadTask(task) {
           fileManager.upsertFile(m);
         } catch {}
       } else {
+        task.speed = 0;
         task.status = 'error';
         try { task.errorText = JSON.parse(xhr.responseText).error || '上传失败'; }
         catch { task.errorText = '上传失败'; }
       }
     };
-    xhr.onerror = () => { task.status = 'error'; task.errorText = '网络异常'; };
-    xhr.onabort = () => { task.status = 'canceled'; task.errorText = ''; };
+    xhr.onerror = () => { task.speed = 0; task.status = 'error'; task.errorText = '网络异常'; };
+    xhr.onabort = () => { task.speed = 0; task.status = 'canceled'; task.errorText = ''; };
     xhr.onloadend = () => {
       task.cancelFn = null;
-      if (aborted && task.status === 'active') task.status = 'canceled';
+      if (aborted && task.status === 'active') { task.speed = 0; task.status = 'canceled'; }
       resolve();
     };
     xhr.send(task.file);
@@ -664,7 +720,9 @@ async function runDownloadTask(task) {
   task.status = 'active';
   task.loaded = 0;
   task.percent = 0;
+  task.speed = 0;
   task.errorText = '';
+  const tracker = createSpeedTracker();
   const controller = new AbortController();
   let aborted = false;
   task.cancelFn = () => { aborted = true; controller.abort(); };
@@ -690,6 +748,7 @@ async function runDownloadTask(task) {
           chunks.push(value);
           task.loaded += value.byteLength;
           task.percent = total > 0 ? Math.min(100, Math.round(task.loaded / total * 100)) : 100;
+          task.speed = tracker.sample(task.loaded);
           const now = Date.now();
           if (now - lastPaint >= 60 || task.percent === 100) {
             lastPaint = now;
@@ -704,13 +763,16 @@ async function runDownloadTask(task) {
       const blob = await res.blob();
       task.loaded = blob.size;
       task.percent = 100;
+      task.speed = tracker.finish(blob.size);
       updateTaskProgressDom(task);
       triggerBrowserSave(blob, task.name);
     }
     task.percent = 100;
+    task.speed = tracker.finish(task.loaded || task.size);
     task.status = 'done';
   } catch (err) {
     chunks.length = 0;
+    task.speed = 0;
     if (aborted || err?.name === 'AbortError') {
       task.status = 'canceled';
       task.errorText = '';
@@ -761,6 +823,7 @@ function enqueueUploads(fileList, extraNotices = [], targetFolderId) {
       status: 'queued',
       loaded: 0,
       percent: 0,
+      speed: 0,
       errorText: '',
       cancelFn: null
     });
@@ -783,6 +846,7 @@ function enqueueDownload(m) {
     status: 'queued',
     loaded: 0,
     percent: 0,
+    speed: 0,
     errorText: '',
     cancelFn: null
   });
@@ -806,6 +870,89 @@ const fileManager = createFileManager({
     $('nav-files-count').textContent = String(count);
     $('mobile-files-count').textContent = String(count);
   }
+});
+
+// --- Online Members Popover ---
+const onlineBtn = $('online');
+const membersPopover = $('members-popover');
+const membersTitle = $('members-title');
+const membersList = $('members-list');
+let onlineMembersData = [];
+
+function renderOnlineMembers() {
+  const count = onlineMembersData.length;
+  membersTitle.textContent = `在线成员（${count}）`;
+  if (!count) {
+    const empty = document.createElement('div');
+    empty.className = 'members-empty';
+    empty.textContent = '暂无在线成员';
+    membersList.replaceChildren(empty);
+    return;
+  }
+  const sorted = [...onlineMembersData].sort((a, b) => {
+    if (me && a.id === me.id) return -1;
+    if (me && b.id === me.id) return 1;
+    return (a.connectedAt || 0) - (b.connectedAt || 0);
+  });
+  const frag = document.createDocumentFragment();
+  for (const member of sorted) {
+    const row = document.createElement('div');
+    row.className = 'member-row';
+    const info = document.createElement('div');
+    info.className = 'member-info';
+    const nameLine = document.createElement('div');
+    nameLine.className = 'member-name-line';
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = member.name;
+    nameLine.append(nameEl);
+    if (me && member.id === me.id) {
+      const meTag = document.createElement('span');
+      meTag.className = 'member-me-tag';
+      meTag.textContent = '你';
+      nameLine.append(meTag);
+    }
+    const subParts = [];
+    if (member.ip) subParts.push(member.ip);
+    if (member.tabs > 1) subParts.push(`${member.tabs} 个连接`);
+    const sub = document.createElement('div');
+    sub.className = 'member-sub';
+    sub.textContent = subParts.length ? subParts.join(' · ') : '在线';
+    info.append(nameLine, sub);
+    const dot = document.createElement('span');
+    dot.className = 'member-dot';
+    row.append(avatar(member), info, dot);
+    frag.append(row);
+  }
+  membersList.replaceChildren(frag);
+}
+
+function setMembersOpen(open) {
+  membersPopover.hidden = !open;
+  onlineBtn.setAttribute('aria-expanded', String(open));
+  if (open) {
+    renderOnlineMembers();
+    api('/api/presence').then(data => {
+      if (Array.isArray(data.members)) {
+        onlineMembersData = data.members;
+        onlineBtn.textContent = `${data.count} 人在线 ▾`;
+        if (!membersPopover.hidden) renderOnlineMembers();
+      }
+    }).catch(() => {});
+  }
+}
+
+onlineBtn.onclick = e => {
+  e.stopPropagation();
+  setMembersOpen(membersPopover.hidden);
+};
+$('members-close').onclick = e => { e.stopPropagation(); setMembersOpen(false); };
+document.addEventListener('click', e => {
+  if (!membersPopover.hidden && !membersPopover.contains(e.target) && e.target !== onlineBtn) {
+    setMembersOpen(false);
+  }
+});
+window.addEventListener('keydown', e => {
+  if (!membersPopover.hidden && e.key === 'Escape') { e.preventDefault(); setMembersOpen(false); }
 });
 
 // --- Connection & Messaging ---
@@ -848,7 +995,12 @@ async function start() {
         error();
       } catch (e) { error(e.message); }
     });
-    source.addEventListener('presence', e => { $('online').textContent = JSON.parse(e.data).count + ' 人在线'; });
+    source.addEventListener('presence', e => {
+      const data = JSON.parse(e.data);
+      onlineMembersData = Array.isArray(data.members) ? data.members : [];
+      onlineBtn.textContent = `${data.count} 人在线 ▾`;
+      if (!membersPopover.hidden) renderOnlineMembers();
+    });
     source.addEventListener('message', e => {
       const m = JSON.parse(e.data);
       const near = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 90;
@@ -884,7 +1036,13 @@ async function start() {
       fileManager.load().catch(() => {});
       recent().catch(() => {});
     });
-    source.onerror = () => { $('status').textContent = '重连中'; $('status-dot').classList.remove('live'); $('online').textContent = '— 人在线'; };
+    source.onerror = () => {
+      $('status').textContent = '重连中';
+      $('status-dot').classList.remove('live');
+      onlineBtn.textContent = '— 人在线';
+      onlineMembersData = [];
+      if (!membersPopover.hidden) renderOnlineMembers();
+    };
   } catch (e) { error('暂时无法连接，正在重试…'); setTimeout(start, 3000); }
 }
 

@@ -51,7 +51,9 @@ export function createFileManager(deps) {
   const viewGridBtn = $('fm-view-grid');
   const typeTabsEl = $('fm-type-tabs');
   const uploadHereBtn = $('fm-upload-here');
+  const uploadImageBtn = $('fm-upload-image');
   const uploadInput = $('fm-file-input');
+  const uploadImageInput = $('fm-image-input');
   const newFolderBtn = $('fm-new-folder');
 
   // Modal DOM refs
@@ -908,9 +910,15 @@ export function createFileManager(deps) {
     if (created?.id) { scope = created.id; tagFilter = ''; renderAll(); }
   });
   uploadHereBtn.onclick = () => uploadInput.click();
+  uploadImageBtn.onclick = () => uploadImageInput.click();
   uploadInput.onchange = () => {
     const picked = [...(uploadInput.files || [])];
     uploadInput.value = '';
+    if (picked.length) enqueueUploads(picked, [], getActiveFolderForUpload());
+  };
+  uploadImageInput.onchange = () => {
+    const picked = [...(uploadImageInput.files || [])];
+    uploadImageInput.value = '';
     if (picked.length) enqueueUploads(picked, [], getActiveFolderForUpload());
   };
   searchInput.addEventListener('input', () => { searchText = searchInput.value; renderFiles(); });
