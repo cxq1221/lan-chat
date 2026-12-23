@@ -124,47 +124,161 @@ $('composer').onsubmit=async e=>{
 };
 $('attach').onclick = () => $('file-input').click();
 $('image').onclick = () => $('image-input').click();
+const MAX_FILE_BYTES = 500_000_000;
+const dropOverlay = $('drop-overlay');
+let dragDepth = 0;
+let uploadQueue = [];
+let uploadTotal = 0;
+let uploadActive = false;
 let uploadCanceled = false;
-$('cancel-upload').onclick = () => { uploadCanceled = true; upload?.abort(); };
+let uploadSkipped = [];
+let currentUploadName = '';
+let currentUploadIndex = 0;
+let currentUploadPercent = 0;
+let lastUploadError = '';
+function updateUploadLabel() {
+  if (!uploadActive) return;
+  const base = uploadTotal > 1
+    ? `正在上传 ${currentUploadName}（${currentUploadIndex}/${uploadTotal}）`
+    : `正在上传 ${currentUploadName}`;
+  $('upload-label').textContent = `${base} · ${currentUploadPercent}%`;
+}
+$('cancel-upload').onclick = () => { uploadCanceled = true; uploadQueue = []; upload?.abort(); };
 function setAttachBusy(busy) { $('attach').disabled = busy; $('image').disabled = busy; }
-function uploadOne(file, label) {
+function uploadOne(file, index) {
   return new Promise(resolve => {
+    currentUploadName = file.name;
+    currentUploadIndex = index;
+    currentUploadPercent = 0;
+    lastUploadError = '';
     error(); $('upload-progress').hidden = false;
-    $('upload-meter').value = 0; $('upload-label').textContent = `${label} · 0%`;
+    $('upload-meter').value = 0; updateUploadLabel();
     const xhr = new XMLHttpRequest(); upload = xhr;
     xhr.open('POST', '/api/files'); xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
-    xhr.upload.onprogress = e => { if (e.lengthComputable) { const percent = Math.min(100, Math.round(e.loaded / e.total * 100)); $('upload-meter').value = percent; $('upload-label').textContent = `${label} · ${percent}%`; } };
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        currentUploadPercent = e.total > 0 ? Math.min(100, Math.round(e.loaded / e.total * 100)) : 100;
+        $('upload-meter').value = currentUploadPercent;
+        updateUploadLabel();
+      }
+    };
     let ok = false;
     xhr.onload = () => {
       if (xhr.status === 201) { ok = true; try { const m = JSON.parse(xhr.responseText); messages.set(m.id,m); render(); bottom(); } catch {} }
-      else { try { error(JSON.parse(xhr.responseText).error || '上传失败，请重试'); } catch { error('上传失败，请重试'); } }
+      else { try { lastUploadError = JSON.parse(xhr.responseText).error || '上传失败，请重试'; } catch { lastUploadError = '上传失败，请重试'; } }
     };
-    xhr.onerror = () => error('上传失败，请检查网络后重试');
-    xhr.onabort = () => error('上传已取消');
+    xhr.onerror = () => { lastUploadError = '上传失败，请检查网络后重试'; };
+    xhr.onabort = () => { lastUploadError = '上传已取消'; };
     xhr.onloadend = () => resolve(ok);
     xhr.send(file);
   });
 }
-async function uploadFiles(fileList) {
+async function uploadFiles(fileList, extraNotices = []) {
   const files = [...(fileList || [])];
-  if (!files.length || upload) return;
-  const tooBig = files.find(f => f.size > 500_000_000);
-  if (tooBig) { error(`「${tooBig.name}」超过 500 MB，单个文件不能大于 500 MB`); return; }
-  const tooLong = files.find(f => new TextEncoder().encode(f.name).length > 255);
-  if (tooLong) { error(`「${tooLong.name}」文件名太长`); return; }
-  uploadCanceled = false; setAttachBusy(true);
-  const failed = []; let done = 0;
-  for (let i = 0; i < files.length; i++) {
-    const label = files.length > 1 ? `正在上传 ${files[i].name}（${i + 1}/${files.length}）` : `正在上传 ${files[i].name}`;
-    if (await uploadOne(files[i], label)) done++; else failed.push(files[i].name);
-    if (uploadCanceled) break;
+  const notices = [...extraNotices];
+  const valid = [];
+  for (const file of files) {
+    if (file.size > MAX_FILE_BYTES) { notices.push(`「${file.name}」超过 500 MB，单个文件不能大于 500 MB`); continue; }
+    if (new TextEncoder().encode(file.name).length > 255) { notices.push(`「${file.name}」文件名太长`); continue; }
+    valid.push(file);
   }
-  upload = null; $('upload-progress').hidden = true; setAttachBusy(false);
-  if (uploadCanceled) error(`上传已取消${done ? `，已完成 ${done} 个` : ''}`);
-  else if (failed.length) error(`${failed.length} 个文件上传失败：${failed.slice(0,3).join('、')}${failed.length > 3 ? ' 等' : ''}`);
-  else error();
+  if (!valid.length) {
+    if (notices.length) error(notices.join('；'));
+    return;
+  }
+  uploadQueue.push(...valid);
+  uploadTotal += valid.length;
+  uploadSkipped.push(...notices);
+  if (uploadActive) {
+    updateUploadLabel();
+    return;
+  }
+  uploadActive = true; uploadCanceled = false; setAttachBusy(true);
+  const failed = []; let done = 0; let index = 0; let singleError = '';
+  while (uploadQueue.length && !uploadCanceled) {
+    const file = uploadQueue.shift();
+    index++;
+    if (await uploadOne(file, index)) done++;
+    else if (!uploadCanceled) { failed.push(file.name); singleError = lastUploadError; }
+  }
+  const skipped = uploadSkipped.splice(0);
+  const totalAttempted = index;
+  uploadQueue = []; uploadTotal = 0; upload = null; uploadActive = false;
+  $('upload-progress').hidden = true; setAttachBusy(false);
+  if (uploadCanceled) {
+    error(`上传已取消${done ? `，已完成 ${done} 个` : ''}`);
+    return;
+  }
+  const summary = [];
+  if (failed.length) {
+    summary.push(totalAttempted === 1 && singleError
+      ? singleError
+      : `${failed.length} 个文件上传失败：${failed.slice(0,3).join('、')}${failed.length > 3 ? ' 等' : ''}`);
+  }
+  if (skipped.length) summary.push(...skipped);
+  error(summary.join('；'));
 }
+function hasDraggedFiles(dataTransfer) {
+  if (!dataTransfer) return false;
+  if (dataTransfer.items?.length) {
+    for (const item of dataTransfer.items) if (item.kind === 'file') return true;
+  }
+  return [...(dataTransfer.types || [])].includes('Files');
+}
+function extractDroppedFiles(dataTransfer) {
+  const files = []; const directories = [];
+  const items = [...(dataTransfer?.items || [])];
+  if (items.length) {
+    for (const item of items) {
+      if (item.kind !== 'file') continue;
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if (entry?.isDirectory) { directories.push(entry.name || '文件夹'); continue; }
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (!files.length && !directories.length && dataTransfer?.files?.length) files.push(...dataTransfer.files);
+    return { files, directories };
+  }
+  return { files: [...(dataTransfer?.files || [])], directories };
+}
+function showDropOverlay(show) {
+  dropOverlay.hidden = !show;
+  dropOverlay.setAttribute('aria-hidden', String(!show));
+}
+function resetDrag() { dragDepth = 0; showDropOverlay(false); }
+window.addEventListener('dragenter', e => {
+  if (!hasDraggedFiles(e.dataTransfer)) return;
+  e.preventDefault();
+  dragDepth++;
+  showDropOverlay(true);
+});
+window.addEventListener('dragover', e => {
+  if (!hasDraggedFiles(e.dataTransfer)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = me ? 'copy' : 'none';
+  if (dropOverlay.hidden) showDropOverlay(true);
+});
+window.addEventListener('dragleave', e => {
+  if (!dragDepth || !hasDraggedFiles(e.dataTransfer)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0 || e.relatedTarget === null) resetDrag();
+});
+window.addEventListener('drop', e => {
+  const isFileDrop = hasDraggedFiles(e.dataTransfer);
+  resetDrag();
+  if (!isFileDrop) return;
+  e.preventDefault();
+  if (!me) { error('正在连接聊天室，请稍后再拖入文件'); return; }
+  const { files, directories } = extractDroppedFiles(e.dataTransfer);
+  const warnings = directories.length
+    ? [`暂不支持直接上传文件夹（${directories.slice(0,2).join('、')}${directories.length > 2 ? ' 等' : ''}），请拖入具体文件或压缩包`]
+    : [];
+  if (!files.length) { if (warnings.length) error(warnings.join('；')); return; }
+  uploadFiles(files, warnings);
+});
+window.addEventListener('dragend', resetDrag);
+window.addEventListener('blur', resetDrag);
 $('file-input').onchange = () => { const files = [...($('file-input').files || [])]; $('file-input').value = ''; uploadFiles(files); };
 $('image-input').onchange = () => { const files = [...($('image-input').files || [])]; $('image-input').value = ''; uploadFiles(files); };
 $('new-messages').onclick=bottom;

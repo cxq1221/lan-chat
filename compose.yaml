@@ -1,8 +1,11 @@
 services:
   chat:
-    build: .
+    build:
+      context: .
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:24-alpine}
     ports:
-      - "81:8787"
+      - "${HOST_PORT:-81}:8787"
     volumes:
       - chat-data:/app/data
     restart: unless-stopped

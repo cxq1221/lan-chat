@@ -45,6 +45,22 @@ test('identities, live delivery, presence, pagination, retention and restart per
     assert.equal(download.status,200);assert.equal(download.headers.get('content-type'),'application/octet-stream');
     assert.match(download.headers.get('content-disposition'),/attachment/);
     assert.deepEqual(Buffer.from(await download.arrayBuffer()),payload);
+    // Empty (0-byte) file and multi-chunk binary file upload
+    const emptyRes=await fetch(base+'/api/files',{method:'POST',headers:{Cookie:a.cookie,Origin:base,'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent('empty.dat')},body:Buffer.alloc(0)});
+    assert.equal(emptyRes.status,201);
+    const emptyMsg=await emptyRes.json();
+    assert.equal(emptyMsg.fileSize,0);
+    assert.equal((await (await fetch(base+'/api/files/'+emptyMsg.fileId)).arrayBuffer()).byteLength,0);
+    const multiChunk=Buffer.alloc(256*1024,0xab);
+    const multiRes=await fetch(base+'/api/files',{method:'POST',headers:{Cookie:a.cookie,Origin:base,'Content-Type':'application/octet-stream; charset=binary','X-File-Name':encodeURIComponent('无后缀文件')},body:multiChunk});
+    assert.equal(multiRes.status,201);
+    const multiMsg=await multiRes.json();
+    assert.equal(multiMsg.fileSize,multiChunk.length);
+    assert.deepEqual(Buffer.from(await (await fetch(base+'/api/files/'+multiMsg.fileId)).arrayBuffer()),multiChunk);
+    const html=await (await fetch(base+'/')).text();
+    assert.match(html,/id="drop-overlay"/);
+    const js=await (await fetch(base+'/app.js')).text();
+    assert.match(js,/addEventListener\('drop'/);
     assert.equal((await fetch(base+'/api/files/00000000-0000-4000-8000-000000000000')).status,404);
     const tooLargeStatus=await new Promise((resolve,reject)=>{
       const socket=connect(Number(new URL(base).port),'127.0.0.1');let response='';
@@ -57,7 +73,7 @@ test('identities, live delivery, presence, pagination, retention and restart per
     assert.equal((await post(a.cookie,'blocked',{Origin:'http://unrelated.invalid'})).status,403);
     for(let n=0;n<105;n++)assert.equal((await post(a.cookie,'分页消息 '+n)).status,201);
     const page=await (await fetch(base+'/api/messages')).json();assert.equal(page.messages.length,100);assert.equal(page.hasMore,true);
-    const older=await (await fetch(base+'/api/messages?before='+page.messages[0].id)).json();assert.equal(older.messages.length,7);assert.equal(older.hasMore,false);assert.equal(new Set([...page.messages,...older.messages].map(m=>m.id)).size,107);
+    const older=await (await fetch(base+'/api/messages?before='+page.messages[0].id)).json();assert.equal(older.messages.length,9);assert.equal(older.hasMore,false);assert.equal(new Set([...page.messages,...older.messages].map(m=>m.id)).size,109);
     sb.controller.abort();await until(()=>sa.events.filter(e=>e.type==='presence').at(-1)?.data.count===1);
     for(const c of connections)c.abort();await stop();
     const db=new DatabaseSync(join(dir,'chat.sqlite'));

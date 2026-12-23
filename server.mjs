@@ -193,7 +193,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/files' && req.method === 'POST') {
       if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
-      if (req.headers['content-type'] !== 'application/octet-stream') return json(res, 415, { error: '需要文件数据' });
+      if ((req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/octet-stream') return json(res, 415, { error: '需要文件数据' });
       const name = fileName(req.headers['x-file-name']);
       if (!name) return json(res, 400, { error: '文件名无效或过长' });
       const declared = Number(req.headers['content-length']);
