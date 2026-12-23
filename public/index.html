@@ -1,3 +1,229 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>同频 · 局域网群聊</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
-<body><main class="shell"><aside><a class="brand" href="/" aria-label="同频首页"><span class="logo">≋</span>同频<span class="brand-en">LOCAL CHAT</span></a><div class="aside-body"><div class="eyebrow">你的聊天空间</div><div class="room"><span>#</span><div>公共聊天室<small>在同一个网络，聊在一起</small></div><span class="room-dot"></span></div><div class="aside-note"><span class="note-icon">↗</span><h2>打开，就聊。</h2><p>把当前网址分享给同一局域网的人，大家就能在这里相遇。</p></div></div><div class="identity" id="identity"><span class="avatar blue">·</span><div><strong>正在分配身份</strong><small>你的自动昵称</small></div></div></aside><section class="chat"><header><div><div class="eyebrow">一起在线</div><h1>公共聊天室 <span>LAN</span></h1></div><div class="connection"><span id="status-dot"></span><span id="status">正在连接</span><i></i><span id="online">— 人在线</span></div></header><div class="desktop-access" id="desktop-access" hidden><strong id="desktop-access-label">局域网访问地址</strong><span id="desktop-room-name"></span><div id="desktop-address-list"></div></div><div class="history-note"><span>◷</span> 消息和文件保留 7 天 <span class="note-separator">·</span> 这里的每个人都能看到你分享的内容</div><div class="timeline" id="timeline" role="log" aria-label="聊天消息" aria-live="polite"><button class="load-more" id="load-more" hidden>加载更早的消息</button><div class="welcome" id="welcome"><div class="welcome-symbol">≋</div><h2>这一刻，我们同频。</h2><p>不用介绍自己，先说声你好吧。</p><span>一个网络 · 一个聊天室</span></div><div id="messages"></div></div><button class="new-messages" id="new-messages" hidden>有新消息 ↓</button><div class="composer-wrap"><div class="error" role="alert" id="error" hidden></div><div class="upload-progress" id="upload-progress" hidden><span id="upload-label"></span><progress id="upload-meter" max="100" value="0"></progress><button id="cancel-upload" type="button">取消</button></div><form id="composer"><textarea id="input" rows="1" maxlength="4000" placeholder="发条消息，或直接拖入任意文件上传…" aria-label="消息内容" disabled></textarea><div class="composer-bottom"><span>Enter 发送 <b>·</b> Shift + Enter 换行</span><div class="composer-actions"><input id="file-input" type="file" multiple hidden disabled><input id="image-input" type="file" accept="image/*" multiple hidden disabled><button id="image" type="button" disabled aria-label="添加图片" title="添加图片，可多选，手机上会打开相册">＋ <span>图片</span></button><button id="attach" type="button" disabled aria-label="上传文件" title="上传文件，可多选，单个最大 500 MB">＋ <span>文件</span></button><button id="send" type="submit" disabled>发送 <span>↑</span></button></div></div></form><div class="footer-note">无需登录，自由交流 · 支持拖拽任意文件直接上传，单个最大 500 MB<span id="length">0 / 4000</span></div></div></section></main><div class="drop-overlay" id="drop-overlay" aria-hidden="true" hidden><div class="drop-card"><div class="drop-icon">↥</div><strong>松开即可直接上传</strong><p>支持任意类型文件、多文件同时拖入 · 单个最大 500 MB</p></div></div></body></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>同频 · 局域网群聊与文件库</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <aside>
+      <a class="brand" href="/" aria-label="同频首页"><span class="logo">≋</span>同频<span class="brand-en">LOCAL CHAT</span></a>
+      <div class="aside-body">
+        <div class="eyebrow">你的空间</div>
+        <nav class="side-nav" aria-label="主导航">
+          <button class="room nav-item active" id="nav-chat" type="button">
+            <span>#</span>
+            <div>公共聊天室<small>在同一个网络，聊在一起</small></div>
+            <span class="room-dot"></span>
+          </button>
+          <button class="room nav-item" id="nav-files" type="button">
+            <span>▤</span>
+            <div>文件库<small>分组、标记、预览与批量管理</small></div>
+            <span class="nav-badge" id="nav-files-count">0</span>
+          </button>
+        </nav>
+        <div class="aside-note">
+          <span class="note-icon">↗</span>
+          <h2>打开，就聊。</h2>
+          <p>把当前网址分享给同一局域网的人，支持拖拽任意文件排队传输，并按文件夹整理归档。</p>
+        </div>
+      </div>
+      <div class="identity" id="identity"><span class="avatar blue">·</span><div><strong>正在分配身份</strong><small>你的自动昵称</small></div></div>
+    </aside>
+
+    <section class="chat">
+      <header>
+        <div class="header-left">
+          <div class="eyebrow" id="header-eyebrow">一起在线</div>
+          <h1 id="header-title">公共聊天室 <span>LAN</span></h1>
+        </div>
+        <div class="header-right">
+          <div class="mobile-switch" role="tablist" aria-label="切换视图">
+            <button id="mobile-nav-chat" type="button" class="active">聊天</button>
+            <button id="mobile-nav-files" type="button">文件 <span id="mobile-files-count">0</span></button>
+          </div>
+          <div class="connection"><span id="status-dot"></span><span id="status">正在连接</span><i></i><span id="online">— 人在线</span></div>
+        </div>
+      </header>
+
+      <div class="desktop-access" id="desktop-access" hidden>
+        <strong id="desktop-access-label">局域网访问地址</strong>
+        <span id="desktop-room-name"></span>
+        <div id="desktop-address-list"></div>
+      </div>
+
+      <div class="view-pane view-chat" id="chat-view">
+        <div class="history-note"><span>◷</span> 消息和文件保留 7 天 <span class="note-separator">·</span> 这里的每个人都能看到你分享的内容</div>
+        <div class="timeline" id="timeline" role="log" aria-label="聊天消息" aria-live="polite">
+          <button class="load-more" id="load-more" hidden>加载更早的消息</button>
+          <div class="welcome" id="welcome">
+            <div class="welcome-symbol">≋</div>
+            <h2>这一刻，我们同频。</h2>
+            <p>不用介绍自己，先说声你好吧。</p>
+            <span>一个网络 · 一个聊天室</span>
+          </div>
+          <div id="messages"></div>
+        </div>
+        <button class="new-messages" id="new-messages" hidden>有新消息 ↓</button>
+      </div>
+
+      <div class="view-pane view-files" id="files-view" hidden>
+        <div class="fm-layout">
+          <div class="fm-sidebar">
+            <div class="fm-side-head">
+              <strong>文件分组</strong>
+              <button id="fm-new-folder" type="button" title="提前创建文件夹分组">＋ 新建</button>
+            </div>
+            <div class="fm-folder-list" id="fm-folder-list"></div>
+            <div class="fm-tags-wrap" id="fm-tags-wrap" hidden>
+              <div class="fm-section-label">按标记筛选</div>
+              <div class="fm-tag-list" id="fm-tag-list"></div>
+            </div>
+          </div>
+
+          <div class="fm-main">
+            <div class="fm-toolbar">
+              <div class="fm-title-block">
+                <h2 id="fm-current-title">全部文件</h2>
+                <small id="fm-current-stats">0 个文件 · 0 B</small>
+              </div>
+              <div class="fm-toolbar-actions">
+                <input id="fm-file-input" type="file" multiple hidden>
+                <button id="fm-upload-here" type="button" class="fm-primary-btn">＋ 上传到「默认文件夹」</button>
+              </div>
+            </div>
+
+            <div class="fm-filters">
+              <input id="fm-search" type="search" class="fm-search" placeholder="搜索文件名、标记或上传者…" aria-label="搜索文件">
+              <div class="fm-type-tabs" id="fm-type-tabs">
+                <button type="button" class="active" data-type="all">全部</button>
+                <button type="button" data-type="image">图片</button>
+                <button type="button" data-type="video">视频</button>
+                <button type="button" data-type="doc">文档</button>
+                <button type="button" data-type="archive">压缩包</button>
+                <button type="button" data-type="other">其他</button>
+              </div>
+              <div class="fm-filter-right">
+                <select id="fm-sort" aria-label="排序方式">
+                  <option value="newest">最新上传</option>
+                  <option value="oldest">最早上传</option>
+                  <option value="name">按文件名</option>
+                  <option value="largest">从大到小</option>
+                  <option value="smallest">从小到大</option>
+                </select>
+                <div class="fm-view-toggle">
+                  <button id="fm-view-list" type="button" class="active" title="列表视图">列表</button>
+                  <button id="fm-view-grid" type="button" title="网格视图">网格</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="fm-batch-bar" id="fm-batch-bar" hidden>
+              <strong id="fm-batch-count">已选 0 个</strong>
+              <button id="fm-batch-all" type="button">全选</button>
+              <button id="fm-batch-clear" type="button">取消</button>
+              <span class="fm-batch-sep"></span>
+              <button id="fm-batch-download" type="button">批量下载</button>
+              <button id="fm-batch-move" type="button">移动到…</button>
+              <button id="fm-batch-star" type="button">星标/取消</button>
+              <button id="fm-batch-tag" type="button">添加标记</button>
+              <button id="fm-batch-delete" type="button" class="danger">删除</button>
+            </div>
+
+            <div class="fm-scroll">
+              <div class="fm-empty" id="fm-empty" hidden>
+                <div class="fm-empty-icon">▤</div>
+                <p>当前条件下暂无文件</p>
+                <small>可直接将任意文件拖入窗口，或点击上方上传按钮</small>
+              </div>
+              <div class="fm-file-list list" id="fm-file-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="queue-dock" id="queue-dock">
+        <div class="error" role="alert" id="error" hidden></div>
+        <div class="transfer-queue" id="transfer-queue" hidden aria-live="polite">
+          <div class="queue-header">
+            <span class="queue-summary" id="queue-summary">传输队列</span>
+            <div class="queue-header-actions">
+              <button id="queue-clear-done" type="button" hidden>清除已完成</button>
+              <button id="queue-cancel-all" type="button" hidden>全部取消</button>
+              <button id="queue-close" type="button" hidden>关闭</button>
+            </div>
+          </div>
+          <div class="queue-list" id="queue-list"></div>
+        </div>
+      </div>
+
+      <div class="composer-wrap" id="composer-wrap">
+        <form id="composer">
+          <textarea id="input" rows="1" maxlength="4000" placeholder="发条消息，或直接拖入任意文件上传…" aria-label="消息内容" disabled></textarea>
+          <div class="composer-bottom">
+            <div class="composer-left">
+              <label class="folder-picker" title="选择本次上传的目标文件夹">
+                <span>📁</span>
+                <select id="upload-folder-select" aria-label="上传目标文件夹" disabled></select>
+              </label>
+              <button id="chat-new-folder" type="button" disabled title="提前新建文件夹分组">＋分组</button>
+              <span class="shortcut-hint">Enter 发送 <b>·</b> Shift + Enter 换行</span>
+            </div>
+            <div class="composer-actions">
+              <input id="file-input" type="file" multiple hidden disabled>
+              <input id="image-input" type="file" accept="image/*,video/*" multiple hidden disabled>
+              <button id="image" type="button" disabled aria-label="添加图片或视频" title="添加图片或视频，可多选，传输中也可继续添加">＋ <span>图片</span></button>
+              <button id="attach" type="button" disabled aria-label="上传文件" title="上传任意文件，可多选，传输中也可继续添加，单个最大 500 MB">＋ <span>文件</span></button>
+              <button id="send" type="submit" disabled>发送 <span>↑</span></button>
+            </div>
+          </div>
+        </form>
+        <div class="footer-note">无需登录，自由交流 · 支持多选/拖拽排队传输，单个最大 500 MB<span id="length">0 / 4000</span></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="drop-overlay" id="drop-overlay" aria-hidden="true" hidden>
+    <div class="drop-card">
+      <div class="drop-icon">↥</div>
+      <strong id="drop-title">松开即可加入传输队列</strong>
+      <p>支持任意类型文件、多文件同时拖入，传输中也可继续追加 · 单个最大 500 MB</p>
+    </div>
+  </div>
+
+  <div class="lightbox" id="media-lightbox" role="dialog" aria-modal="true" aria-label="媒体预览" hidden>
+    <div class="lightbox-bar">
+      <div class="lightbox-info">
+        <strong id="lightbox-name"></strong>
+        <small id="lightbox-meta"></small>
+      </div>
+      <div class="lightbox-actions">
+        <button id="lightbox-download" type="button">下载</button>
+        <button id="lightbox-close" type="button" aria-label="关闭预览">关闭</button>
+      </div>
+    </div>
+    <div class="lightbox-stage" id="lightbox-stage">
+      <button class="lightbox-nav prev" id="lightbox-prev" type="button" aria-label="上一个" hidden>‹</button>
+      <div class="lightbox-media" id="lightbox-media"></div>
+      <button class="lightbox-nav next" id="lightbox-next" type="button" aria-label="下一个" hidden>›</button>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="app-modal" role="dialog" aria-modal="true" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="modal-title"></strong>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-error" id="modal-error" hidden></div>
+      <div class="modal-foot">
+        <button id="modal-cancel" type="button">取消</button>
+        <button id="modal-confirm" type="button" class="primary">确定</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

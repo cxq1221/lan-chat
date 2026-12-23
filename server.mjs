@@ -43,6 +43,17 @@ if (!columns.has('fileId')) db.exec('ALTER TABLE messages ADD COLUMN fileId TEXT
 if (!columns.has('fileName')) db.exec('ALTER TABLE messages ADD COLUMN fileName TEXT');
 if (!columns.has('fileSize')) db.exec('ALTER TABLE messages ADD COLUMN fileSize INTEGER');
 if (!columns.has('filePath')) db.exec('ALTER TABLE messages ADD COLUMN filePath TEXT');
+if (!columns.has('folderId')) db.exec("ALTER TABLE messages ADD COLUMN folderId TEXT DEFAULT 'default'");
+if (!columns.has('starred')) db.exec('ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0');
+if (!columns.has('tags')) db.exec("ALTER TABLE messages ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
+db.exec(`CREATE TABLE IF NOT EXISTS folders (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  isDefault INTEGER NOT NULL DEFAULT 0,
+  createdAt INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_file ON messages(fileId);`);
+db.prepare("INSERT OR IGNORE INTO folders (id, name, isDefault, createdAt) VALUES ('default', '默认文件夹', 1, ?)").run(Date.now());
 const retention = 7 * 86400_000;
 const clean = () => {
   const cutoff = Date.now() - retention;
@@ -75,7 +86,71 @@ const streams = new Map();
 const shades = ['blue', 'green', 'amber', 'rose', 'violet', 'teal'];
 const colors = ['蓝色', '青色', '金色', '粉色', '紫色', '碧色'];
 const animals = ['水獭', '狐狸', '海豚', '小鹿', '企鹅', '松鼠', '白鲸', '熊猫', '山雀', '海豹'];
-const query = `SELECT m.id,m.userId,m.text,m.createdAt,m.fileId,m.fileName,m.fileSize,u.name,u.color FROM messages m JOIN users u ON u.id=m.userId`;
+const query = `SELECT m.id,m.userId,m.text,m.createdAt,m.fileId,m.fileName,m.fileSize,COALESCE(m.folderId,'default') AS folderId,COALESCE(m.starred,0) AS starred,COALESCE(m.tags,'[]') AS tags,u.name,u.color FROM messages m JOIN users u ON u.id=m.userId`;
+function parseTags(raw) {
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter(v => typeof v === 'string') : [];
+  } catch { return []; }
+}
+function normalizeTags(input) {
+  if (!Array.isArray(input)) return null;
+  const seen = new Set();
+  const out = [];
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const tag = item.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 24);
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+function cleanFolderName(raw) {
+  if (typeof raw !== 'string') return null;
+  const value = raw.replace(/[\\/\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!value || value.length > 60) return null;
+  return value;
+}
+function hydrateMessage(row) {
+  if (!row) return row;
+  return {
+    ...row,
+    folderId: row.fileId ? (row.folderId || 'default') : null,
+    starred: Boolean(row.starred),
+    tags: parseTags(row.tags)
+  };
+}
+function listFolders() {
+  const cutoff = Date.now() - retention;
+  const folders = db.prepare('SELECT id, name, isDefault, createdAt FROM folders ORDER BY isDefault DESC, createdAt ASC').all();
+  const stats = db.prepare(`SELECT COALESCE(folderId,'default') AS folderId, COUNT(*) AS fileCount, COALESCE(SUM(fileSize),0) AS totalSize FROM messages WHERE fileId IS NOT NULL AND createdAt>=? GROUP BY COALESCE(folderId,'default')`).all(cutoff);
+  const byId = new Map(stats.map(s => [s.folderId, s]));
+  return folders.map(f => ({
+    id: f.id,
+    name: f.name,
+    isDefault: Boolean(f.isDefault),
+    createdAt: f.createdAt,
+    fileCount: Number(byId.get(f.id)?.fileCount || 0),
+    totalSize: Number(byId.get(f.id)?.totalSize || 0)
+  }));
+}
+function listFiles() {
+  const cutoff = Date.now() - retention;
+  return db.prepare(query + ' WHERE m.fileId IS NOT NULL AND m.createdAt>=? ORDER BY m.createdAt DESC, m.id DESC').all(cutoff).map(hydrateMessage);
+}
+function resolveFolderId(raw) {
+  const id = typeof raw === 'string' ? raw.trim() : '';
+  if (!id || id === 'default') return 'default';
+  return db.prepare('SELECT id FROM folders WHERE id=?').get(id) ? id : 'default';
+}
+function deletePhysicalFile(row) {
+  if (!row?.fileId) return;
+  const target = row.filePath ? join(saveDir, row.filePath) : join(fileDir, row.fileId);
+  try { unlinkSync(target); } catch (error) { if (error.code !== 'ENOENT') console.error('文件删除失败', error); }
+}
 const emit = (res, type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 function broadcast(type, data) { for (const res of streams.keys()) emit(res, type, data); }
 function presence() { broadcast('presence', { count: new Set(streams.values()).size }); }
@@ -102,6 +177,43 @@ function fileName(raw) {
   } catch {}
   return null;
 }
+const inlineMediaTypes = new Map([
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.png', 'image/png'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+  ['.bmp', 'image/bmp'],
+  ['.avif', 'image/avif'],
+  ['.ico', 'image/x-icon'],
+  ['.mp4', 'video/mp4'],
+  ['.m4v', 'video/mp4'],
+  ['.webm', 'video/webm'],
+  ['.mov', 'video/quicktime'],
+  ['.ogv', 'video/ogg']
+]);
+function inlineMediaType(name) {
+  const value = String(name || '');
+  const dot = value.lastIndexOf('.');
+  return dot > 0 ? inlineMediaTypes.get(value.slice(dot).toLowerCase()) || null : null;
+}
+function parseRange(header, size) {
+  if (!header || size <= 0) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (!match[1] && !match[2])) return 'invalid';
+  let start, end;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return 'invalid';
+  }
+  return { start, end };
+}
 function dateFolder(ts) {
   const date = new Date(ts), pad = value => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
@@ -119,7 +231,8 @@ function uniqueName(folder, name) {
   for (let n = 1; existsSync(join(folder, candidate)) && n < 1000; n++) candidate = `${stem}-${n}${ext}`;
   return candidate;
 }
-function fileMessage(id) { return db.prepare(query + ' WHERE m.id=?').get(id); }
+function fileMessage(id) { return hydrateMessage(db.prepare(query + ' WHERE m.id=?').get(id)); }
+function fileMessageByFileId(fileId) { return hydrateMessage(db.prepare(query + ' WHERE m.fileId=? AND m.createdAt>=?').get(fileId, Date.now() - retention)); }
 async function body(req) {
   let chunks = []; let size = 0;
   for await (const chunk of req) { size += chunk.length; if (size > 24_000) throw new Error('消息太长'); chunks.push(chunk); }
@@ -128,12 +241,13 @@ async function body(req) {
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/files.js', ['files.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']]
 ]);
 const server = http.createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'");
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/api/health' && req.method === 'GET') {
@@ -153,12 +267,198 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': type }); return res.end(readFileSync(join(root, 'public', name)));
     }
     if (url.pathname === '/api/me' && req.method === 'GET') return json(res, 200, identity(req, res));
+    if (url.pathname === '/api/folders' && req.method === 'GET') {
+      return json(res, 200, { folders: listFolders() });
+    }
+    if (url.pathname === '/api/folders' && req.method === 'POST') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      if (!(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: '需要 JSON 请求' });
+      identity(req, res);
+      const data = await body(req);
+      const name = cleanFolderName(data.name);
+      if (!name) return json(res, 400, { error: '请输入 1–60 字符的有效文件夹名称' });
+      const exists = db.prepare('SELECT id FROM folders WHERE lower(name)=lower(?)').get(name);
+      if (exists) return json(res, 409, { error: '已存在同名文件夹' });
+      const id = randomUUID();
+      const createdAt = Date.now();
+      db.prepare('INSERT INTO folders (id, name, isDefault, createdAt) VALUES (?, ?, 0, ?)').run(id, name, createdAt);
+      const folder = { id, name, isDefault: false, createdAt, fileCount: 0, totalSize: 0 };
+      broadcast('folders_changed', { folders: listFolders() });
+      return json(res, 201, folder);
+    }
+    const folderMatch = /^\/api\/folders\/(default|[a-f0-9-]{36})$/.exec(url.pathname);
+    if (folderMatch && req.method === 'PATCH') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      if (!(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: '需要 JSON 请求' });
+      identity(req, res);
+      const folderId = folderMatch[1];
+      const existing = db.prepare('SELECT id, name, isDefault, createdAt FROM folders WHERE id=?').get(folderId);
+      if (!existing) return json(res, 404, { error: '文件夹不存在' });
+      const data = await body(req);
+      const name = cleanFolderName(data.name);
+      if (!name) return json(res, 400, { error: '请输入 1–60 字符的有效文件夹名称' });
+      const dup = db.prepare('SELECT id FROM folders WHERE lower(name)=lower(?) AND id!=?').get(name, folderId);
+      if (dup) return json(res, 409, { error: '已存在同名文件夹' });
+      db.prepare('UPDATE folders SET name=? WHERE id=?').run(name, folderId);
+      const folders = listFolders();
+      broadcast('folders_changed', { folders });
+      return json(res, 200, folders.find(f => f.id === folderId));
+    }
+    if (folderMatch && req.method === 'DELETE') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      identity(req, res);
+      const folderId = folderMatch[1];
+      const existing = db.prepare('SELECT id, isDefault FROM folders WHERE id=?').get(folderId);
+      if (!existing) return json(res, 404, { error: '文件夹不存在' });
+      if (existing.isDefault) return json(res, 400, { error: '默认文件夹不能删除' });
+      const moved = db.prepare("UPDATE messages SET folderId='default' WHERE folderId=?").run(folderId);
+      db.prepare('DELETE FROM folders WHERE id=?').run(folderId);
+      const folders = listFolders();
+      broadcast('folders_changed', { folders });
+      broadcast('files_changed', {});
+      return json(res, 200, { ok: true, movedCount: Number(moved.changes || 0), folders });
+    }
+    if (url.pathname === '/api/files' && req.method === 'GET') {
+      return json(res, 200, { folders: listFolders(), files: listFiles() });
+    }
+    if (url.pathname === '/api/files/batch' && req.method === 'POST') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      if (!(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: '需要 JSON 请求' });
+      identity(req, res);
+      const data = await body(req);
+      const action = data.action;
+      const rawIds = Array.isArray(data.fileIds) ? data.fileIds : [];
+      const fileIds = [...new Set(rawIds.filter(id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)))].slice(0, 500);
+      if (!fileIds.length) return json(res, 400, { error: '请选择至少一个文件' });
+      let affected = 0;
+      if (action === 'move') {
+        const targetId = typeof data.folderId === 'string' ? data.folderId.trim() : '';
+        if (!targetId || !db.prepare('SELECT id FROM folders WHERE id=?').get(targetId)) {
+          return json(res, 400, { error: '目标文件夹不存在' });
+        }
+        const stmt = db.prepare('UPDATE messages SET folderId=? WHERE fileId=?');
+        for (const fid of fileIds) affected += Number(stmt.run(targetId, fid).changes || 0);
+      } else if (action === 'delete') {
+        const sel = db.prepare('SELECT id, fileId, filePath FROM messages WHERE fileId=?');
+        const del = db.prepare('DELETE FROM messages WHERE fileId=?');
+        for (const fid of fileIds) {
+          const row = sel.get(fid);
+          if (!row) continue;
+          deletePhysicalFile(row);
+          del.run(fid);
+          broadcast('file_deleted', { id: row.id, fileId: row.fileId });
+          affected++;
+        }
+      } else if (action === 'star' || action === 'unstar') {
+        const flag = action === 'star' ? 1 : 0;
+        const stmt = db.prepare('UPDATE messages SET starred=? WHERE fileId=?');
+        for (const fid of fileIds) affected += Number(stmt.run(flag, fid).changes || 0);
+      } else if (action === 'tag') {
+        const cleaned = normalizeTags([data.tag]);
+        if (!cleaned?.length) return json(res, 400, { error: '请输入有效标记名称' });
+        const tag = cleaned[0];
+        const sel = db.prepare('SELECT tags FROM messages WHERE fileId=?');
+        const upd = db.prepare('UPDATE messages SET tags=? WHERE fileId=?');
+        for (const fid of fileIds) {
+          const row = sel.get(fid);
+          if (!row) continue;
+          const next = normalizeTags([...parseTags(row.tags), tag]);
+          upd.run(JSON.stringify(next), fid);
+          affected++;
+        }
+      } else {
+        return json(res, 400, { error: '不支持的批量操作' });
+      }
+      const folders = listFolders();
+      broadcast('folders_changed', { folders });
+      broadcast('files_changed', {});
+      return json(res, 200, { ok: true, affected, folders });
+    }
+    const fileItemMatch = /^\/api\/files\/([a-f0-9-]{36})$/.exec(url.pathname);
+    if (fileItemMatch && req.method === 'PATCH') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      if (!(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: '需要 JSON 请求' });
+      identity(req, res);
+      const fid = fileItemMatch[1];
+      const current = db.prepare('SELECT id, fileId, fileName, folderId, starred, tags FROM messages WHERE fileId=? AND createdAt>=?').get(fid, Date.now() - retention);
+      if (!current) return json(res, 404, { error: '文件不存在或已过期' });
+      const data = await body(req);
+      let nextName = current.fileName;
+      let nextFolder = current.folderId || 'default';
+      let nextStarred = Number(current.starred || 0);
+      let nextTags = current.tags || '[]';
+      let folderChanged = false;
+      if (data.fileName !== undefined) {
+        const cleaned = fileName(encodeURIComponent(String(data.fileName || '')));
+        if (!cleaned) return json(res, 400, { error: '文件名无效或过长' });
+        nextName = cleaned;
+      }
+      if (data.folderId !== undefined) {
+        const targetId = typeof data.folderId === 'string' ? data.folderId.trim() : '';
+        if (!targetId || !db.prepare('SELECT id FROM folders WHERE id=?').get(targetId)) {
+          return json(res, 400, { error: '目标文件夹不存在' });
+        }
+        folderChanged = targetId !== nextFolder;
+        nextFolder = targetId;
+      }
+      if (data.starred !== undefined) {
+        nextStarred = data.starred ? 1 : 0;
+      }
+      if (data.tags !== undefined) {
+        const cleaned = normalizeTags(data.tags);
+        if (!cleaned) return json(res, 400, { error: '标记格式无效' });
+        nextTags = JSON.stringify(cleaned);
+      }
+      db.prepare('UPDATE messages SET fileName=?, folderId=?, starred=?, tags=? WHERE fileId=?').run(nextName, nextFolder, nextStarred, nextTags, fid);
+      const updated = fileMessageByFileId(fid);
+      broadcast('file_updated', updated);
+      if (folderChanged) broadcast('folders_changed', { folders: listFolders() });
+      return json(res, 200, updated);
+    }
+    if (fileItemMatch && req.method === 'DELETE') {
+      if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
+      identity(req, res);
+      const fid = fileItemMatch[1];
+      const row = db.prepare('SELECT id, fileId, filePath FROM messages WHERE fileId=?').get(fid);
+      if (!row) return json(res, 404, { error: '文件不存在或已删除' });
+      deletePhysicalFile(row);
+      db.prepare('DELETE FROM messages WHERE fileId=?').run(fid);
+      broadcast('file_deleted', { id: row.id, fileId: row.fileId });
+      broadcast('folders_changed', { folders: listFolders() });
+      return json(res, 200, { ok: true, id: row.id, fileId: row.fileId });
+    }
     const download = /^\/api\/files\/([a-f0-9-]{36})$/.exec(url.pathname);
     if (download && req.method === 'GET') {
       const row = db.prepare('SELECT fileName,fileSize,filePath FROM messages WHERE fileId=? AND createdAt>=?').get(download[1], Date.now() - retention);
       if (!row) return json(res, 404, { error: '文件不存在或已过期' });
       const source = row.filePath ? join(saveDir, row.filePath) : join(fileDir, download[1]);
+      if (!existsSync(source)) return json(res, 404, { error: '文件不存在或已过期' });
       const safeAscii = row.fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
+      const mediaType = url.searchParams.get('inline') === '1' ? inlineMediaType(row.fileName) : null;
+      if (mediaType) {
+        const range = parseRange(req.headers.range, row.fileSize);
+        if (range === 'invalid') {
+          res.writeHead(416, { 'Content-Range': `bytes */${row.fileSize}`, 'Accept-Ranges': 'bytes' });
+          return res.end();
+        }
+        const headers = {
+          'Content-Type': mediaType,
+          'Accept-Ranges': 'bytes',
+          'Content-Disposition': `inline; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(row.fileName)}`,
+          'Cache-Control': 'private, max-age=3600',
+          'X-Content-Type-Options': 'nosniff'
+        };
+        if (range) {
+          res.writeHead(206, { ...headers, 'Content-Length': range.end - range.start + 1, 'Content-Range': `bytes ${range.start}-${range.end}/${row.fileSize}` });
+          const stream = createReadStream(source, { start: range.start, end: range.end });
+          stream.on('error', error => { console.error('预览失败', error); res.destroy(error); });
+          stream.pipe(res); return;
+        }
+        res.writeHead(200, { ...headers, 'Content-Length': row.fileSize });
+        const stream = createReadStream(source);
+        stream.on('error', error => { console.error('预览失败', error); res.destroy(error); });
+        stream.pipe(res); return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': row.fileSize,
         'Content-Disposition': `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(row.fileName)}`,
         'X-Content-Type-Options': 'nosniff' });
@@ -169,7 +469,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/messages' && req.method === 'GET') {
       const before = url.searchParams.get('before');
       if (before && (!/^\d+$/.test(before) || !Number.isSafeInteger(Number(before)))) return json(res, 400, { error: '无效分页' });
-      const rows = db.prepare(query + ' WHERE m.createdAt>=? AND m.id<? ORDER BY m.id DESC LIMIT 101').all(Date.now() - retention, before ? Number(before) : Number.MAX_SAFE_INTEGER);
+      const rows = db.prepare(query + ' WHERE m.createdAt>=? AND m.id<? ORDER BY m.id DESC LIMIT 101').all(Date.now() - retention, before ? Number(before) : Number.MAX_SAFE_INTEGER).map(hydrateMessage);
       return json(res, 200, { hasMore: rows.length > 100, messages: rows.slice(0, 100).reverse() });
     }
     if (url.pathname === '/api/events' && req.method === 'GET') {
@@ -200,6 +500,7 @@ const server = http.createServer(async (req, res) => {
       if (!Number.isSafeInteger(declared) || declared < 0) return json(res, 411, { error: '无法确定文件大小' });
       if (declared > maxFileBytes) return json(res, 413, { error: '文件不能超过 500 MB' });
       const user = identity(req, res);
+      const targetFolderId = resolveFolderId(req.headers['x-folder-id']);
       const id = randomUUID(), createdAt = Date.now(), day = dateFolder(createdAt);
       const folder = join(saveDir, day);
       mkdirSync(folder, { recursive: true });
@@ -218,9 +519,11 @@ const server = http.createServer(async (req, res) => {
         const stored = uniqueName(folder, storageName(name));
         dest = join(folder, stored);
         await rename(temp, dest);
-        const result = db.prepare('INSERT INTO messages (userId,text,createdAt,fileId,fileName,fileSize,filePath) VALUES (?,?,?,?,?,?,?)').run(user.id, '', createdAt, id, name, size, join(day, stored));
+        const result = db.prepare('INSERT INTO messages (userId,text,createdAt,fileId,fileName,fileSize,filePath,folderId) VALUES (?,?,?,?,?,?,?,?)').run(user.id, '', createdAt, id, name, size, join(day, stored), targetFolderId);
         const message = fileMessage(Number(result.lastInsertRowid));
-        broadcast('message', message); return json(res, 201, message);
+        broadcast('message', message);
+        broadcast('folders_changed', { folders: listFolders() });
+        return json(res, 201, message);
       } catch (error) {
         if (handle) await handle.close();
         await rm(temp, { force: true });

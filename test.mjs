@@ -59,8 +59,13 @@ test('identities, live delivery, presence, pagination, retention and restart per
     assert.deepEqual(Buffer.from(await (await fetch(base+'/api/files/'+multiMsg.fileId)).arrayBuffer()),multiChunk);
     const html=await (await fetch(base+'/')).text();
     assert.match(html,/id="drop-overlay"/);
+    assert.match(html,/id="transfer-queue"/);
+    assert.match(html,/id="media-lightbox"/);
+    assert.match(html,/id="files-view"/);
     const js=await (await fetch(base+'/app.js')).text();
     assert.match(js,/addEventListener\('drop'/);
+    const filesJs=await (await fetch(base+'/files.js')).text();
+    assert.match(filesJs,/createFileManager/);
     assert.equal((await fetch(base+'/api/files/00000000-0000-4000-8000-000000000000')).status,404);
     const tooLargeStatus=await new Promise((resolve,reject)=>{
       const socket=connect(Number(new URL(base).port),'127.0.0.1');let response='';
@@ -86,4 +91,140 @@ test('identities, live delivery, presence, pagination, retention and restart per
     assert.equal(existsSync(join(dir,'files',fileMessage.fileId)),false);
     assert.equal((await fetch(base+'/api/files/'+fileMessage.fileId)).status,404);
   } finally {for(const c of connections)c.abort();await stop();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('inline media range streaming, folders, file management and batch operations', {timeout:20000}, async () => {
+  const dir = mkdtempSync(join(tmpdir(),'lan-chat-fm-'));
+  let child, base;
+  async function start() {
+    child=spawn(process.execPath,['server.mjs'],{cwd:import.meta.dirname,env:{...process.env,PORT:'0',DATA_DIR:dir},stdio:['ignore','pipe','pipe']});
+    base=await new Promise((resolve,reject)=>{child.stdout.on('data',chunk=>{const match=chunk.toString().match(/http:\/\/localhost:\d+/);if(match)resolve(match[0]);});child.once('error',reject);child.once('exit',code=>reject(new Error('Server exited '+code)));});
+  }
+  async function stop(){if(child?.exitCode===null){const exited=once(child,'exit');child.kill('SIGTERM');await exited;}}
+  try {
+    await start();
+    const meRes = await fetch(base+'/api/me');
+    const cookie = meRes.headers.get('set-cookie').split(';')[0];
+    const jsonHeaders = { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' };
+
+    // 1. Default folder exists and cannot be deleted
+    const initFolders = (await (await fetch(base+'/api/folders')).json()).folders;
+    assert.equal(initFolders.length, 1);
+    assert.equal(initFolders[0].id, 'default');
+    assert.equal(initFolders[0].isDefault, true);
+    assert.equal((await fetch(base+'/api/folders/default', { method: 'DELETE', headers: { Cookie: cookie, Origin: base } })).status, 400);
+
+    // 2. Pre-create folder, reject duplicate, rename folder
+    const createRes = await fetch(base+'/api/folders', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name: '设计稿' }) });
+    assert.equal(createRes.status, 201);
+    const folder = await createRes.json();
+    assert.equal(folder.name, '设计稿');
+    assert.equal((await fetch(base+'/api/folders', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name: '设计稿' }) })).status, 409);
+    const renFolderRes = await fetch(base+'/api/folders/'+folder.id, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ name: '视觉素材' }) });
+    assert.equal(renFolderRes.status, 200);
+    assert.equal((await renFolderRes.json()).name, '视觉素材');
+
+    // 3. Upload image into custom folder, video into default, svg for XSS check
+    const pngData = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3,4]);
+    const imgUp = await fetch(base+'/api/files', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent('banner.png'), 'X-Folder-Id': folder.id },
+      body: pngData
+    });
+    assert.equal(imgUp.status, 201);
+    const imgMsg = await imgUp.json();
+    assert.equal(imgMsg.folderId, folder.id);
+
+    const videoData = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz');
+    const vidUp = await fetch(base+'/api/files', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent('clip.mp4') },
+      body: videoData
+    });
+    assert.equal(vidUp.status, 201);
+    const vidMsg = await vidUp.json();
+    assert.equal(vidMsg.folderId, 'default');
+
+    const svgUp = await fetch(base+'/api/files', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent('xss.svg'), 'X-Folder-Id': 'nonexistent' },
+      body: Buffer.from('<svg></svg>')
+    });
+    assert.equal(svgUp.status, 201);
+    const svgMsg = await svgUp.json();
+    assert.equal(svgMsg.folderId, 'default');
+
+    // 4. Inline media & Range streaming + SVG attachment enforcement
+    const imgInline = await fetch(base+'/api/files/'+imgMsg.fileId+'?inline=1');
+    assert.equal(imgInline.status, 200);
+    assert.equal(imgInline.headers.get('content-type'), 'image/png');
+    assert.match(imgInline.headers.get('content-disposition'), /^inline/);
+
+    const vidRange = await fetch(base+'/api/files/'+vidMsg.fileId+'?inline=1', { headers: { Range: 'bytes=10-19' } });
+    assert.equal(vidRange.status, 206);
+    assert.equal(vidRange.headers.get('content-type'), 'video/mp4');
+    assert.equal(vidRange.headers.get('content-range'), `bytes 10-19/${videoData.length}`);
+    assert.equal(await vidRange.text(), 'abcdefghij');
+
+    const badRange = await fetch(base+'/api/files/'+vidMsg.fileId+'?inline=1', { headers: { Range: 'bytes=999-1000' } });
+    assert.equal(badRange.status, 416);
+
+    const svgInline = await fetch(base+'/api/files/'+svgMsg.fileId+'?inline=1');
+    assert.equal(svgInline.status, 200);
+    assert.equal(svgInline.headers.get('content-type'), 'application/octet-stream');
+    assert.match(svgInline.headers.get('content-disposition'), /^attachment/);
+
+    // 5. Rename, star, tag, and move single file
+    const patchRes = await fetch(base+'/api/files/'+imgMsg.fileId, {
+      method: 'PATCH',
+      headers: jsonHeaders,
+      body: JSON.stringify({ fileName: 'hero.png', starred: true, tags: ['重要', '重要', '首页'], folderId: 'default' })
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.fileName, 'hero.png');
+    assert.equal(patched.starred, true);
+    assert.deepEqual(patched.tags, ['重要', '首页']);
+    assert.equal(patched.folderId, 'default');
+
+    // 6. Batch move, tag, star, delete
+    const batchMove = await fetch(base+'/api/files/batch', {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ action: 'move', fileIds: [imgMsg.fileId, vidMsg.fileId], folderId: folder.id })
+    });
+    assert.equal(batchMove.status, 200);
+    assert.equal((await batchMove.json()).affected, 2);
+
+    const batchTag = await fetch(base+'/api/files/batch', {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ action: 'tag', fileIds: [imgMsg.fileId, vidMsg.fileId], tag: '待评审' })
+    });
+    assert.equal(batchTag.status, 200);
+
+    const listed = await (await fetch(base+'/api/files')).json();
+    assert.equal(listed.files.length, 3);
+    const listedVid = listed.files.find(f => f.fileId === vidMsg.fileId);
+    assert.equal(listedVid.folderId, folder.id);
+    assert.deepEqual(listedVid.tags, ['待评审']);
+
+    // 7. Deleting custom folder moves its files safely back to default
+    const delFolder = await fetch(base+'/api/folders/'+folder.id, { method: 'DELETE', headers: { Cookie: cookie, Origin: base } });
+    assert.equal(delFolder.status, 200);
+    assert.equal((await delFolder.json()).movedCount, 2);
+    const afterFolderDel = await (await fetch(base+'/api/files')).json();
+    assert.equal(afterFolderDel.folders.length, 1);
+    assert.ok(afterFolderDel.files.every(f => f.folderId === 'default'));
+
+    // 8. Delete single file + batch delete
+    const delOne = await fetch(base+'/api/files/'+svgMsg.fileId, { method: 'DELETE', headers: { Cookie: cookie, Origin: base } });
+    assert.equal(delOne.status, 200);
+    assert.equal((await fetch(base+'/api/files/'+svgMsg.fileId)).status, 404);
+
+    const batchDel = await fetch(base+'/api/files/batch', {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ action: 'delete', fileIds: [imgMsg.fileId, vidMsg.fileId] })
+    });
+    assert.equal(batchDel.status, 200);
+    assert.equal((await (await fetch(base+'/api/files')).json()).files.length, 0);
+  } finally {await stop();rmSync(dir,{recursive:true,force:true});}
 });
