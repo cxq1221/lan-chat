@@ -12,7 +12,7 @@ test('identities, live delivery, presence, pagination, retention and restart per
   const dir = mkdtempSync(join(tmpdir(),'lan-chat-test-'));
   let child, base; const connections=[];
   async function start() {
-    child=spawn(process.execPath,['server.mjs'],{cwd:import.meta.dirname,env:{...process.env,PORT:'0',DATA_DIR:dir},stdio:['ignore','pipe','pipe']});
+    child=spawn(process.execPath,['server.mjs'],{cwd:import.meta.dirname,env:{...process.env,PORT:'0',DATA_DIR:dir,MIN_FREE_DISK_GB:'0'},stdio:['ignore','pipe','pipe']});
     base=await new Promise((resolve,reject)=>{child.stdout.on('data',chunk=>{const match=chunk.toString().match(/http:\/\/localhost:\d+/);if(match)resolve(match[0]);});child.once('error',reject);child.once('exit',code=>reject(new Error('Server exited '+code)));});
   }
   async function stop(){if(child?.exitCode===null){const exited=once(child,'exit');child.kill('SIGTERM');await exited;}}
@@ -91,8 +91,8 @@ test('identities, live delivery, presence, pagination, retention and restart per
     sb.controller.abort();await until(()=>sa.events.filter(e=>e.type==='presence').at(-1)?.data.count===1);
     for(const c of connections)c.abort();await stop();
     const db=new DatabaseSync(join(dir,'chat.sqlite'));
-    db.prepare('INSERT INTO messages (userId,text,createdAt) VALUES (?,?,?)').run(a.user.id,'expired',Date.now()-8*86400000);
-    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now()-8*86400000,fileMessage.id);
+    db.prepare('INSERT INTO messages (userId,text,createdAt) VALUES (?,?,?)').run(a.user.id,'expired',Date.now()-61*86400000);
+    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now()-61*86400000,fileMessage.id);
     db.close();
     await start();assert.deepEqual((await identity(a.cookie)).user,a.user);
     const retained=await(await fetch(base+'/api/messages')).json();assert.equal(retained.messages.length,100);assert.equal(retained.messages.at(-1).text,'分页消息 104');
@@ -106,7 +106,7 @@ test('inline media range streaming, folders, file management and batch operation
   const dir = mkdtempSync(join(tmpdir(),'lan-chat-fm-'));
   let child, base;
   async function start() {
-    child=spawn(process.execPath,['server.mjs'],{cwd:import.meta.dirname,env:{...process.env,PORT:'0',DATA_DIR:dir},stdio:['ignore','pipe','pipe']});
+    child=spawn(process.execPath,['server.mjs'],{cwd:import.meta.dirname,env:{...process.env,PORT:'0',DATA_DIR:dir,MIN_FREE_DISK_GB:'0'},stdio:['ignore','pipe','pipe']});
     base=await new Promise((resolve,reject)=>{child.stdout.on('data',chunk=>{const match=chunk.toString().match(/http:\/\/localhost:\d+/);if(match)resolve(match[0]);});child.once('error',reject);child.once('exit',code=>reject(new Error('Server exited '+code)));});
   }
   async function stop(){if(child?.exitCode===null){const exited=once(child,'exit');child.kill('SIGTERM');await exited;}}
@@ -236,4 +236,73 @@ test('inline media range streaming, folders, file management and batch operation
     assert.equal(batchDel.status, 200);
     assert.equal((await (await fetch(base+'/api/files')).json()).files.length, 0);
   } finally {await stop();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('60-day retention and low-disk (<80GB) oldest-batch auto cleanup', {timeout:20000}, async () => {
+  const { startChatServer } = await import('./server.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'lan-chat-disk-'));
+  let simulatedFree = 100 * 1024 ** 3; // 100 GB initially
+  let service;
+  try {
+    service = await startChatServer({
+      port: 0,
+      dataDir: dir,
+      minFreeDiskBytes: 80 * 1024 ** 3,
+      diskCleanupBatchSize: 2,
+      getFreeDiskBytes: () => simulatedFree
+    });
+    const base = `http://127.0.0.1:${service.port}`;
+    const health = await (await fetch(base + '/api/health')).json();
+    assert.equal(health.storage.retentionDays, 60);
+    assert.equal(health.storage.minFreeDiskBytes, 80 * 1024 ** 3);
+
+    const meRes = await fetch(base + '/api/me');
+    const cookie = meRes.headers.get('set-cookie').split(';')[0];
+    const uploaded = [];
+    for (let i = 1; i <= 5; i++) {
+      const res = await fetch(base + '/api/files', {
+        method: 'POST',
+        headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/octet-stream', 'X-File-Name': `file-${i}.bin` },
+        body: Buffer.alloc(1024, i)
+      });
+      assert.equal(res.status, 201);
+      uploaded.push(await res.json());
+    }
+
+    // Backdate file-1 to 61 days ago (expired) and file-2 to 30 days ago (retained)
+    const db = new DatabaseSync(join(dir, 'chat.sqlite'));
+    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now() - 61 * 86400_000, uploaded[0].id);
+    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now() - 30 * 86400_000, uploaded[1].id);
+    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now() - 20 * 86400_000, uploaded[2].id);
+    db.prepare('UPDATE messages SET createdAt=? WHERE id=?').run(Date.now() - 10 * 86400_000, uploaded[3].id);
+    db.close();
+
+    service.clean();
+    assert.equal((await fetch(base + '/api/files/' + uploaded[0].fileId)).status, 404, '61-day file should be purged');
+    assert.equal((await fetch(base + '/api/files/' + uploaded[1].fileId)).status, 200, '30-day file should be kept');
+
+    // Simulate remaining disk space dropping below 80 GB -> should delete oldest batch (file-2 & file-3), then stop once space recovers
+    let calls = 0;
+    const origFree = simulatedFree;
+    void origFree;
+    await service.close();
+    service = await startChatServer({
+      port: 0,
+      dataDir: dir,
+      minFreeDiskBytes: 80 * 1024 ** 3,
+      diskCleanupBatchSize: 2,
+      getFreeDiskBytes: () => (calls++ === 0 ? 75 * 1024 ** 3 : 82 * 1024 ** 3)
+    });
+    const base2 = `http://127.0.0.1:${service.port}`;
+    // Startup clean() already ran with calls=0 (75GB -> deletes batch of 2 oldest: file-2 & file-3, then calls=1 -> 82GB -> stops)
+    assert.equal((await fetch(base2 + '/api/files/' + uploaded[1].fileId)).status, 404, 'oldest file-2 should be evicted');
+    assert.equal((await fetch(base2 + '/api/files/' + uploaded[2].fileId)).status, 404, 'second oldest file-3 should be evicted');
+    assert.equal((await fetch(base2 + '/api/files/' + uploaded[3].fileId)).status, 200, 'newer file-4 should remain');
+    assert.equal((await fetch(base2 + '/api/files/' + uploaded[4].fileId)).status, 200, 'newest file-5 should remain');
+    const remaining = (await (await fetch(base2 + '/api/files')).json()).files;
+    assert.equal(remaining.length, 2);
+  } finally {
+    await service?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -54,16 +54,108 @@ db.exec(`CREATE TABLE IF NOT EXISTS folders (
 );
 CREATE INDEX IF NOT EXISTS messages_file ON messages(fileId);`);
 db.prepare("INSERT OR IGNORE INTO folders (id, name, isDefault, createdAt) VALUES ('default', '默认文件夹', 1, ?)").run(Date.now());
-const retention = 7 * 86400_000;
+const retentionDays = Math.max(1, Number(options.retentionDays ?? process.env.RETENTION_DAYS ?? 60) || 60);
+const retention = retentionDays * 86400_000;
+const parsedMinFreeGb = options.minFreeDiskBytes !== undefined
+  ? Number(options.minFreeDiskBytes) / (1024 ** 3)
+  : Number(process.env.MIN_FREE_DISK_GB ?? 80);
+const minFreeDiskBytes = Number.isFinite(parsedMinFreeGb) && parsedMinFreeGb > 0
+  ? Math.round(parsedMinFreeGb * (1024 ** 3))
+  : 0;
+const diskCleanupBatchSize = Math.max(1, Math.min(200, Number(options.diskCleanupBatchSize ?? process.env.DISK_CLEANUP_BATCH_SIZE ?? 10) || 10));
+const getDiskStats = options.getDiskStats || (() => {
+  try {
+    const stat = statfsSync(saveDir);
+    const bsize = Number(stat.bsize);
+    return {
+      freeBytes: Number(stat.bavail) * bsize,
+      totalBytes: Number(stat.blocks) * bsize
+    };
+  } catch (error) {
+    console.error('获取磁盘空间失败', error);
+    return { freeBytes: null, totalBytes: null };
+  }
+});
+function getFreeDiskBytes() {
+  if (typeof options.getFreeDiskBytes === 'function') return options.getFreeDiskBytes();
+  return getDiskStats().freeBytes;
+}
+function getStorageInfo() {
+  const stats = getDiskStats();
+  const freeBytes = typeof options.getFreeDiskBytes === 'function' ? options.getFreeDiskBytes() : stats.freeBytes;
+  return {
+    freeBytes: Number.isFinite(freeBytes) ? freeBytes : null,
+    totalBytes: Number.isFinite(stats.totalBytes) ? stats.totalBytes : null,
+    minFreeDiskBytes,
+    retentionDays,
+    diskCleanupBatchSize
+  };
+}
+function formatGiB(bytes) {
+  return (bytes / (1024 ** 3)).toFixed(1) + ' GB';
+}
+function removeEmptyDateDir(filePath) {
+  if (!filePath || (!filePath.includes('/') && !filePath.includes('\\'))) return;
+  const folder = dirname(join(saveDir, filePath));
+  if (folder === saveDir) return;
+  try { rmdirSync(folder); } catch {}
+}
+const streams = new Map();
+const emit = (res, type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+function broadcast(type, data) { for (const res of streams.keys()) emit(res, type, data); }
+function deleteStoredFile(row) {
+  if (!row?.fileId) return;
+  const target = row.filePath ? join(saveDir, row.filePath) : join(fileDir, row.fileId);
+  try { unlinkSync(target); } catch (error) { if (error.code !== 'ENOENT') console.error('文件清理失败', error); }
+  removeEmptyDateDir(row.filePath);
+}
+function enforceDiskSpace(extraNeededBytes = 0) {
+  if (keepFiles || minFreeDiskBytes <= 0) return { deletedCount: 0, freedBytes: 0 };
+  const targetFree = minFreeDiskBytes + Math.max(0, Number(extraNeededBytes) || 0);
+  let freeBytes = getFreeDiskBytes();
+  if (!Number.isFinite(freeBytes) || freeBytes >= targetFree) return { deletedCount: 0, freedBytes: 0 };
+
+  let deletedCount = 0;
+  let freedBytes = 0;
+  const selBatch = db.prepare('SELECT id, fileId, filePath, fileSize FROM messages WHERE fileId IS NOT NULL ORDER BY createdAt ASC, id ASC LIMIT ?');
+  const delRow = db.prepare('DELETE FROM messages WHERE id=?');
+
+  for (let round = 0; round < 200; round++) {
+    const batch = selBatch.all(diskCleanupBatchSize);
+    if (!batch.length) break;
+    for (const row of batch) {
+      deleteStoredFile(row);
+      delRow.run(row.id);
+      deletedCount++;
+      freedBytes += Number(row.fileSize || 0);
+      broadcast('file_deleted', { id: row.id, fileId: row.fileId });
+    }
+    freeBytes = getFreeDiskBytes();
+    if (!Number.isFinite(freeBytes) || freeBytes >= targetFree) break;
+  }
+
+  if (deletedCount > 0) {
+    console.log(`磁盘剩余空间低于 ${formatGiB(minFreeDiskBytes)}（当前剩余 ${Number.isFinite(freeBytes) ? formatGiB(freeBytes) : '未知'}），已自动删除最早的 ${deletedCount} 个文件（释放 ${(freedBytes / (1024 ** 2)).toFixed(1)} MB）`);
+    broadcast('folders_changed', { folders: listFolders() });
+    broadcast('files_changed', {});
+  }
+  return { deletedCount, freedBytes };
+}
 const clean = () => {
   const cutoff = Date.now() - retention;
+  const expiredFiles = db.prepare('SELECT id, fileId, filePath FROM messages WHERE createdAt < ? AND fileId IS NOT NULL').all(cutoff);
   if (!keepFiles) {
-    const expired = db.prepare('SELECT fileId,filePath FROM messages WHERE createdAt < ? AND fileId IS NOT NULL').all(cutoff);
-    for (const {fileId, filePath} of expired) {
-      try { unlinkSync(filePath ? join(saveDir, filePath) : join(fileDir, fileId)); } catch (error) { if (error.code !== 'ENOENT') console.error('文件清理失败', error); }
-    }
+    for (const row of expiredFiles) deleteStoredFile(row);
   }
-  db.prepare('DELETE FROM messages WHERE createdAt < ?').run(cutoff);
+  const removed = db.prepare('DELETE FROM messages WHERE createdAt < ?').run(cutoff);
+  if (expiredFiles.length > 0) {
+    console.log(`已自动清理超过 ${retentionDays} 天的 ${expiredFiles.length} 个过期文件`);
+    for (const row of expiredFiles) broadcast('file_deleted', { id: row.id, fileId: row.fileId });
+    broadcast('folders_changed', { folders: listFolders() });
+  } else if (Number(removed.changes || 0) > 0) {
+    broadcast('files_changed', {});
+  }
+  return enforceDiskSpace();
 };
 clean();
 for (const name of readdirSync(fileDir)) {
@@ -82,7 +174,6 @@ for (const entry of readdirSync(saveDir, { withFileTypes: true })) {
   }
 }
 const cleanup = setInterval(clean, 60_000);
-const streams = new Map();
 const shades = ['blue', 'green', 'amber', 'rose', 'violet', 'teal'];
 const colors = ['蓝色', '青色', '金色', '粉色', '紫色', '碧色'];
 const animals = ['水獭', '狐狸', '海豚', '小鹿', '企鹅', '松鼠', '白鲸', '熊猫', '山雀', '海豹'];
@@ -147,12 +238,8 @@ function resolveFolderId(raw) {
   return db.prepare('SELECT id FROM folders WHERE id=?').get(id) ? id : 'default';
 }
 function deletePhysicalFile(row) {
-  if (!row?.fileId) return;
-  const target = row.filePath ? join(saveDir, row.filePath) : join(fileDir, row.fileId);
-  try { unlinkSync(target); } catch (error) { if (error.code !== 'ENOENT') console.error('文件删除失败', error); }
+  deleteStoredFile(row);
 }
-const emit = (res, type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-function broadcast(type, data) { for (const res of streams.keys()) emit(res, type, data); }
 function clientIp(req) {
   const raw = String(req.socket?.remoteAddress || '').trim();
   return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
@@ -280,7 +367,8 @@ const server = http.createServer(async (req, res) => {
         name: roomName,
         host: hostName,
         port: server.address()?.port,
-        version
+        version,
+        storage: getStorageInfo()
       });
     }
     if (req.method === 'GET' && assets.has(url.pathname)) {
@@ -344,7 +432,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, movedCount: Number(moved.changes || 0), folders });
     }
     if (url.pathname === '/api/files' && req.method === 'GET') {
-      return json(res, 200, { folders: listFolders(), files: listFiles() });
+      return json(res, 200, { folders: listFolders(), files: listFiles(), storage: getStorageInfo() });
     }
     if (url.pathname === '/api/files/batch' && req.method === 'POST') {
       if (!sameOrigin(req)) return json(res, 403, { error: '请求来源不匹配' });
@@ -526,6 +614,7 @@ const server = http.createServer(async (req, res) => {
       if (!Number.isSafeInteger(declared) || declared < 0) return json(res, 411, { error: '无法确定文件大小' });
       if (declared > maxFileBytes) return json(res, 413, { error: '文件不能超过 800 MB' });
       const user = identity(req, res);
+      enforceDiskSpace(declared);
       const targetFolderId = resolveFolderId(req.headers['x-folder-id']);
       const id = randomUUID(), createdAt = Date.now(), day = dateFolder(createdAt);
       const folder = join(saveDir, day);
@@ -613,6 +702,9 @@ return {
   version,
   saveDir,
   keepFiles,
+  clean,
+  enforceDiskSpace,
+  getStorageInfo,
   close() {
     if (closing) return closing;
     clearInterval(cleanup);

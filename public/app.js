@@ -301,7 +301,7 @@ function removeChatMessage(id, fileId) {
 }
 
 function render() {
-  const cutoff = Date.now() - 7 * 86400000;
+  const cutoff = Date.now() - 60 * 86400000;
   for (const [id, m] of messages) {
     if (m.createdAt < cutoff) {
       messages.delete(id);
@@ -967,7 +967,7 @@ async function recent() {
   const first = !historyLoaded;
   if (first) hasMore = data.hasMore;
   historyLoaded = true;
-  for (const [id, m] of messages) if (m.createdAt < Date.now() - 7 * 86400000) messages.delete(id);
+  for (const [id, m] of messages) if (m.createdAt < Date.now() - 60 * 86400000) messages.delete(id);
   for (const m of collected) messages.set(m.id, m);
   render(); if (first || near) bottom();
 }

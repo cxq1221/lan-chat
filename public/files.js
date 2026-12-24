@@ -28,6 +28,7 @@ export function createFileManager(deps) {
 
   let folders = [{ id: 'default', name: '默认文件夹', isDefault: true, fileCount: 0, totalSize: 0 }];
   let files = [];
+  let storageInfo = null;
   let scope = 'all'; // 'all' | 'starred' | folderId
   let typeFilter = 'all';
   let tagFilter = '';
@@ -686,7 +687,10 @@ export function createFileManager(deps) {
     } else {
       titleEl.textContent = getFolderName(scope);
     }
-    statsEl.textContent = `${list.length} 个文件 · ${fileSize(totalBytes)}`;
+    const freeText = Number.isFinite(storageInfo?.freeBytes)
+      ? ` · 磁盘剩余 ${(storageInfo.freeBytes / (1024 ** 3)).toFixed(1)} GB`
+      : '';
+    statsEl.textContent = `${list.length} 个文件 · ${fileSize(totalBytes)}${freeText}`;
 
     const targetFolderName = getFolderName(getActiveFolderForUpload());
     uploadHereBtn.textContent = `＋ 上传到「${targetFolderName}」`;
@@ -902,6 +906,7 @@ export function createFileManager(deps) {
   async function load() {
     const data = await api('/api/files');
     files = Array.isArray(data.files) ? data.files : [];
+    if (data.storage) storageInfo = data.storage;
     applyFolders(data.folders || folders);
   }
 
