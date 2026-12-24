@@ -79,7 +79,7 @@ test('identities, live delivery, presence, pagination, retention and restart per
     const tooLargeStatus=await new Promise((resolve,reject)=>{
       const socket=connect(Number(new URL(base).port),'127.0.0.1');let response='';
       socket.once('error',reject);socket.on('data',chunk=>{response+=chunk;const code=/^HTTP\/1\.1 (\d+)/.exec(response)?.[1];if(code){resolve(Number(code));socket.destroy();}});
-      socket.once('connect',()=>socket.write('POST /api/files HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-File-Name: oversized.bin\r\nContent-Length: 500000001\r\nConnection: close\r\n\r\n'));
+      socket.once('connect',()=>socket.write('POST /api/files HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-File-Name: oversized.bin\r\nContent-Length: 838860801\r\nConnection: close\r\n\r\n'));
     });
     assert.equal(tooLargeStatus,413);
     assert.equal((await post(a.cookie,'  ')).status,400);

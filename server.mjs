@@ -32,7 +32,7 @@ const saveDir = options.saveDir || process.env.SAVE_DIR
 mkdirSync(saveDir, { recursive: true });
 const appOwnsFiles = saveDir === fileDir;
 const keepFiles = options.keepFiles ?? (process.env.KEEP_FILES === undefined ? !appOwnsFiles : process.env.KEEP_FILES !== '0');
-const maxFileBytes = 500_000_000;
+const maxFileBytes = 800 * 1024 * 1024;
 const db = new DatabaseSync(join(dir, 'chat.sqlite'));
 db.exec(`PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL);
@@ -524,7 +524,7 @@ const server = http.createServer(async (req, res) => {
       if (!name) return json(res, 400, { error: '文件名无效或过长' });
       const declared = Number(req.headers['content-length']);
       if (!Number.isSafeInteger(declared) || declared < 0) return json(res, 411, { error: '无法确定文件大小' });
-      if (declared > maxFileBytes) return json(res, 413, { error: '文件不能超过 500 MB' });
+      if (declared > maxFileBytes) return json(res, 413, { error: '文件不能超过 800 MB' });
       const user = identity(req, res);
       const targetFolderId = resolveFolderId(req.headers['x-folder-id']);
       const id = randomUUID(), createdAt = Date.now(), day = dateFolder(createdAt);
@@ -555,7 +555,7 @@ const server = http.createServer(async (req, res) => {
         await rm(temp, { force: true });
         if (dest) await rm(dest, { force: true });
         console.error('上传失败', error);
-        if (!res.headersSent) return json(res, error.message.includes('大小') ? 413 : 400, { error: error.message.includes('大小') ? '文件不能超过 500 MB' : '上传失败，请重试' });
+        if (!res.headersSent) return json(res, error.message.includes('大小') ? 413 : 400, { error: error.message.includes('大小') ? '文件不能超过 800 MB' : '上传失败，请重试' });
         return;
       }
     }
@@ -563,6 +563,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) { if (!res.headersSent) json(res, 400, { error: '请求未完成，请稍后重试' }); else res.end(); console.error(error.message); }
 });
 const requestedPort = options.port ?? Number(process.env.PORT || 81);
+server.requestTimeout = 0;
 const candidates = options.fallback ? [...new Set([requestedPort, 8787, 0])] : [requestedPort];
 function listen(port, host) {
   return new Promise((resolve, reject) => {

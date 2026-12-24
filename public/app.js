@@ -9,7 +9,7 @@ const messageNodes = new Map();
 const timeline = $('timeline');
 const input = $('input');
 const folderSelect = $('upload-folder-select');
-const MAX_FILE_BYTES = 500_000_000;
+const MAX_FILE_BYTES = 800 * 1024 * 1024;
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i;
 const VIDEO_RE = /\.(mp4|m4v|webm|mov|ogv)$/i;
 
@@ -802,7 +802,7 @@ function enqueueUploads(fileList, extraNotices = [], targetFolderId) {
   const notices = [...extraNotices];
   const valid = [];
   for (const file of files) {
-    if (file.size > MAX_FILE_BYTES) { notices.push(`「${file.name}」超过 500 MB，单个文件不能大于 500 MB`); continue; }
+    if (file.size > MAX_FILE_BYTES) { notices.push(`「${file.name}」超过 800 MB，单个文件不能大于 800 MB`); continue; }
     if (new TextEncoder().encode(file.name).length > 255) { notices.push(`「${file.name}」文件名太长`); continue; }
     valid.push(file);
   }
